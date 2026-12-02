@@ -101,10 +101,11 @@ exports.main = async event => {
     // API-gateway callers carry the original authenticated token. The native
     // mini bootstrap alone uses OPENID/APPID from the trusted WeChat runtime.
     const accessToken = event.tcbContext?.accessToken || '';
-    const data = await createLink({ auth, store })(event, { accessToken, openId: context.OPENID, appId: context.APPID });
+    const emailDeliveryEnabled = process.env.EMAIL_DELIVERY_ENABLED === 'true';
+    const data = await createLink({ auth, store, emailDeliveryEnabled })(event, { accessToken, openId: context.OPENID, appId: context.APPID });
     return { ok: true, data };
   } catch (error) {
-    const known = ['AUTH_REQUIRED','ACCOUNT_RESTRICTED','AUTH_UNAVAILABLE','ORIGINAL_ACCOUNT_REQUIRED','ACCOUNT_CONFLICT','IDENTITY_MISMATCH','INVALID_ACTION','INVALID_EMAIL','INVALID_CODE','CHALLENGE_EXPIRED','BINDING_BUSY','BINDING_UNCONFIRMED','RATE_LIMITED','captcha_required','captcha_invalid'];
+    const known = ['AUTH_REQUIRED','ACCOUNT_RESTRICTED','AUTH_UNAVAILABLE','EMAIL_DELIVERY_DISABLED','ORIGINAL_ACCOUNT_REQUIRED','ACCOUNT_CONFLICT','IDENTITY_MISMATCH','INVALID_ACTION','INVALID_EMAIL','INVALID_CODE','CHALLENGE_EXPIRED','BINDING_BUSY','BINDING_UNCONFIRMED','RATE_LIMITED','captcha_required','captcha_invalid'];
     const safe = known.includes(error.code);
     return { ok: false, error: { code: safe ? error.code : 'LINK_UNAVAILABLE', message: safe ? error.message : '暂时无法连接账号服务，请稍后重试' } };
   }

@@ -38,7 +38,7 @@ function fixture() {
     for (const [k, value] of pending) value ? db.set(k, value) : db.delete(k);
     return result;
   } };
-  const handle = createLink({ auth, store, originalAppId: 'wx-mini', clock: () => ticks });
+  const handle = createLink({ auth, store, emailDeliveryEnabled: true, originalAppId: 'wx-mini', clock: () => ticks });
   const invoke = (action, token, value = {}) => handle({ ...value, action }, { accessToken: token });
   const begin = (token, email) => invoke('begin', token, { email });
   const finish = (token, email, attempt, code = '123456') => invoke('finish', token, { email, attempt, code });
@@ -46,13 +46,46 @@ function fixture() {
     verifyEmail: flag => { confirmed = flag; }, issueFlag: flag => { issueFlag = flag; } };
 }
 const rejects = (promise, code) => assert.rejects(promise, e => e.code === code);
+test('default configuration pauses both send paths without reserving a challenge or hiding existing links', async () => {
+  const f = fixture(), email = 'owner@example.invalid';
+  Object.assign(f.profiles.first, { email, email_verified: true });
+  f.store.change = () => assert.fail('a paused send must not open a transaction');
+  f.auth.send = f.auth.sendLogin = () => assert.fail('a paused send must not request a message');
+  const handle = createLink({ auth: f.auth, store: f.store, originalAppId: 'wx-mini' });
+  const caller = { accessToken: 'first' };
+  for (const action of ['begin', 'emailLoginBegin']) {
+    await rejects(handle({ action, email, emailDeliveryEnabled: true }, caller), 'EMAIL_DELIVERY_DISABLED');
+  }
+  const status = await handle({ action: 'status' }, caller);
+  assert.deepEqual(status, { userId: 'original', emailAvailable: true, emailDeliveryEnabled: false,
+    emailLinked: true, maskedEmail: 'o***@example.invalid' });
+  const boot = await handle({ action: 'openWechat', code: 'native-code' }, { openId: 'old-openid', appId: 'wx-mini' });
+  assert.equal(boot.accessToken, 'first');
+  assert.equal(boot.emailDeliveryEnabled, false);
+  assert.equal(boot.emailLinked, true);
+});
+
+test('pausing new sends still allows both previously issued challenges to finish', async () => {
+  const f = fixture(), email = 'owner@example.invalid', caller = { accessToken: 'first' };
+  const paused = createLink({ auth: f.auth, store: f.store, originalAppId: 'wx-mini', clock: () => 100 });
+  const binding = await f.begin('first', email);
+  const result = await paused({ action: 'finish', attempt: binding.attempt, email, code: '123456' }, caller);
+  assert.equal(result.emailLinked, true);
+  assert.equal(result.emailDeliveryEnabled, false);
+  f.auth.sendLogin = (uid, target) => f.auth.send('first', uid, target);
+  f.auth.signIn = () => ({ sub: 'original', access_token: 'first' });
+  const login = await f.invoke('emailLoginBegin', 'first', { email });
+  const verified = await paused({ action: 'emailLoginFinish', attempt: login.attempt, email, code: '123456' }, caller);
+  assert.deepEqual(verified, { userId: 'original', emailLoginVerified: true });
+});
+
 test('the original native account, mailbox and all new sessions keep one subject and old ownership', async () => {
   const f = fixture(), email = 'owner@example.invalid';
   const boot = await f.handle({ action: 'openWechat', code: 'one-time-code' }, { openId: 'old-openid', appId: 'wx-mini' });
   assert.equal(boot.userId, 'original');
   const { attempt } = await f.begin('first', ' OWNER@example.invalid ');
   const bound = await f.finish('first', email, attempt);
-  assert.deepEqual(bound, { userId: boot.userId, emailAvailable: true, emailLinked: true, maskedEmail: 'o***@example.invalid' });
+  assert.deepEqual(bound, { userId: boot.userId, emailAvailable: true, emailDeliveryEnabled: true, emailLinked: true, maskedEmail: 'o***@example.invalid' });
   assert.deepEqual(await f.finish('first', email, attempt), bound);
   assert.deepEqual(f.edits, ['original']);
   assert.deepEqual(f.historical, { item: 'old-openid', chat: 'old-openid' });

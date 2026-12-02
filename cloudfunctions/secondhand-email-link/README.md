@@ -6,10 +6,16 @@
 
 ## 部署依赖
 
-1. 在同一上海环境开启邮箱验证码，配置可发信的内置代发或已获批准的 SMTP。保留原微信身份源和用户名密码登录。
+1. 确认目标上海环境已有原微信身份源及所需的登录方式。部署函数时可以先使用原微信账号登录并查询邮箱绑定状态。
 2. 创建集合 `secondhand_email_challenges`，将客户端读写权限都设置为禁止。函数通过服务端 SDK 访问它。集合保存请求编号、邮箱和账号的哈希、尝试次数及有效期。验证码和登录凭据不落库。过期在业务逻辑内强制执行。清理过期文档时可使用日期字段 `purgeAt`。
 3. 此目录作为 Node.js Event 云函数 `secondhand-email-link` 部署，安装锁定依赖。在函数环境变量中设置本环境已有的 `CLOUDBASE_PUBLISHABLE_KEY`。客户端经 CloudBase 网关发送的用户令牌必须能从 `tcbContext.accessToken` 取得。
 4. 原生小程序的 request 合法域名和共享客户端配置均需指向本环境的 HTTPS 网关。微信构建使用原来的真实 AppID。
+
+## 启用与暂停验证码发送
+
+本函数默认暂停发送。只有函数环境变量 `EMAIL_DELIVERY_ENABLED` 精确等于小写字符串 `true` 时才允许发送。请先确认发信通道、额度与费用，再配置环境的邮箱验证码登录及内置代发或已获批准的 SMTP，最后设置此变量。设为 `false` 或移除变量可暂停新的绑定和登录验证码。暂停后生效的新调用返回 `EMAIL_DELIVERY_DISABLED`，已发出的验证码在原有效期内仍可验证。
+
+绑定状态响应中的 `emailAvailable` 表示可查询邮箱功能，`emailLinked` 表示该用户已有已验证邮箱，`emailDeliveryEnabled` 表示本函数允许请求新验证码。该开关仅覆盖本函数的 `begin` 和 `emailLoginBegin`。直接使用 CloudBase Auth 的客户端遵循环境自己的邮箱登录和发信配置。[腾讯云登录配置](https://docs.cloudbase.net/api-reference/manager/node/login-config)
 
 ## 核验
 

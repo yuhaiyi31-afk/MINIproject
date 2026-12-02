@@ -17,10 +17,10 @@ function verifiedEmail(profile) {
     p.id === 'email' && typeof p.provider_user_id === 'string' &&
     p.provider_user_id.toLowerCase() === profile.email.toLowerCase());
 }
-function status(profile) {
+function status(profile, emailDeliveryEnabled) {
   const email = profile.email || '';
   const at = email.indexOf('@');
-  return { userId: profile.sub, emailAvailable: true, emailLinked: verifiedEmail(profile),
+  return { userId: profile.sub, emailAvailable: true, emailDeliveryEnabled, emailLinked: verifiedEmail(profile),
     maskedEmail: at > 0 ? email.slice(0, 1) + '***' + email.slice(at) : '' };
 }
 function sameEmail(profile, email) {
@@ -32,7 +32,7 @@ const expired = () => fail('CHALLENGE_EXPIRED', '验证码已失效，请重新�
 const occupied = () => fail('ACCOUNT_CONFLICT', '这个邮箱已关联其他账号，无法绑定');
 const inFlight = () => fail('BINDING_BUSY', '上一条绑定请求正在处理，请稍后刷新');
 
-function createLink({ auth, store, originalAppId = 'wx8ddcae156fbdc583', clock = Date.now, random = () => randomBytes(18).toString('hex') }) {
+function createLink({ auth, store, emailDeliveryEnabled = false, originalAppId = 'wx8ddcae156fbdc583', clock = Date.now, random = () => randomBytes(18).toString('hex') }) {
   return async function handle(input, caller) {
     if (input.action === 'openWechat') {
       // OPENID and APPID come exclusively from the native cloud invocation context.
@@ -46,10 +46,10 @@ function createLink({ auth, store, originalAppId = 'wx8ddcae156fbdc583', clock =
       }
       if (input.fullSession === true) {
         if (!session.refresh_token) fail('AUTH_REQUIRED', '云端未返回完整会话');
-        return { ...status(profile), session: { sub: profile.sub, access_token: session.access_token,
+        return { ...status(profile, emailDeliveryEnabled), session: { sub: profile.sub, access_token: session.access_token,
           refresh_token: session.refresh_token, expires_in: session.expires_in } };
       }
-      return { ...status(profile), accessToken: session.access_token };
+      return { ...status(profile, emailDeliveryEnabled), accessToken: session.access_token };
     }
     const bearer = caller.accessToken;
     if (!bearer) fail('AUTH_REQUIRED', '登录已过期，请重新登录');
@@ -58,20 +58,22 @@ function createLink({ auth, store, originalAppId = 'wx8ddcae156fbdc583', clock =
     if (!uid || typeof uid !== 'string') fail('AUTH_REQUIRED', '无法核对账号编号');
     const legacy = Array.isArray(profile.providers) && profile.providers.find(p => p.id === originalAppId && p.provider_user_id);
     const hasOriginal = legacy && await store.hasOriginal(legacy.provider_user_id);
-    if (input.action === 'status') return status(profile);
+    if (input.action === 'status') return status(profile, emailDeliveryEnabled);
     const emailLogin = input.action === 'emailLoginBegin' || input.action === 'emailLoginFinish';
     const userKey = (emailLogin ? 'l-' : 'u-') + digest(uid);
     if (input.action === 'captcha') return { ...await auth.captcha(uid), userId: uid };
     if (input.action === 'verifyCaptcha') return { ...await auth.verifyCaptcha(uid, input.token, input.answer), userId: uid };
     if (!emailLogin && !['begin', 'finish'].includes(input.action)) fail('INVALID_ACTION', '不支持的账号操作');
+    const startsChallenge = input.action === 'begin' || input.action === 'emailLoginBegin';
+    if (startsChallenge && !emailDeliveryEnabled) fail('EMAIL_DELIVERY_DISABLED', '邮箱验证码发送暂未开放');
     const email = emailOf(input.email);
     if (emailLogin) {
       if (!hasOriginal || !verifiedEmail(profile) || profile.email.toLowerCase() !== email) {
         fail('IDENTITY_MISMATCH', '请使用当前微信账号已验证的邮箱');
       }
-    } else if (sameEmail(profile, email)) return status(profile);
+    } else if (sameEmail(profile, email)) return status(profile, emailDeliveryEnabled);
     const emailKey = 'e-' + digest(email);
-    if (input.action === 'begin' || input.action === 'emailLoginBegin') {
+    if (startsChallenge) {
       const attempt = random();
       // Reserve before sending so a concurrent/stale response cannot replace a newer attempt.
       await store.change([userKey], ([last], put) => {
@@ -130,7 +132,7 @@ function createLink({ auth, store, originalAppId = 'wx8ddcae156fbdc583', clock =
       if (!sameEmail(before, email)) await auth.setVerifiedContact(bearer, uid, email);
       const after = await auth.me(bearer, uid);
       if (after.sub !== uid || !sameEmail(after, email)) fail('BINDING_UNCONFIRMED', '云端尚未确认邮箱，请刷新账号状态');
-      return status(after);
+      return status(after, emailDeliveryEnabled);
     } finally {
       await store.change([userKey], ([row], put) => {
         if (row?.requestId === requestId) {

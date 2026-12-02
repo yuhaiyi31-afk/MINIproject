@@ -101,7 +101,7 @@ test('native mailbox flow authenticates through createLink and reads the existin
   const identity = { sub: uid, email: boundEmail, email_verified: true,
     providers: [{ id: caller.appId, provider_user_id: caller.openId }] };
   const actions = [], challenges = new Map();
-  const handle = createLink({ originalAppId: caller.appId,
+  const handle = createLink({ originalAppId: caller.appId, emailDeliveryEnabled: true,
     store: {
       hasOriginal: id => historicalProfiles.has(id),
       change(keys, perform) {
