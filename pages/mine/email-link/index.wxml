@@ -1,11 +1,12 @@
 <view class="page">
   <view class="card">
-    <text class="title">绑定登录邮箱</text>
-    <text class="secondary">绑定后，可在微信、iPhone 和 Android 用这个邮箱登录同一个奥大小助手账号。</text>
+    <text class="title">{{loginMode ? '用已绑定的邮箱登录' : '绑定登录邮箱'}}</text>
+    <text class="secondary">{{loginMode ? '请用原微信和绑定的邮箱验证同一个账号。' : '绑定后，可在微信、iPhone 和 Android 用这个邮箱登录同一个奥大小助手账号。'}}</text>
     <button wx:if="{{!userId}}" class="primary" bindtap="open" loading="{{busy}}" disabled="{{busy}}">用当前微信核验身份</button>
     <block wx:else>
       <text class="label">账号编号</text><text selectable="true" class="uid">{{userId}}</text>
-      <block wx:if="{{emailLinked}}"><text class="label">已验证邮箱</text><text>{{maskedEmail}}</text></block>
+      <block wx:if="{{loginMode && !emailLinked}}"><text class="notice">当前微信账号还没有绑定邮箱，请返回选择微信登录后绑定。</text></block>
+      <block wx:elif="{{!loginMode && emailLinked}}"><text class="label">已验证邮箱</text><text>{{maskedEmail}}</text></block>
       <block wx:else>
         <text class="label">我的邮箱</text>
         <input class="field" value="{{email}}" data-key="email" bindinput="input" disabled="{{busy || !!attempt}}" maxlength="254" placeholder="输入自己能收信的邮箱"/>
@@ -13,11 +14,11 @@
         <button wx:if="{{!attempt}}" class="primary" bindtap="send" loading="{{busy}}" disabled="{{busy}}">发送邮箱验证码</button>
         <block wx:else>
           <text class="label">邮件验证码</text><input class="field" type="number" maxlength="6" value="{{code}}" data-key="code" bindinput="input" placeholder="6 位数字"/>
-          <button class="primary" loading="{{busy}}" disabled="{{busy || code.length !== 6}}" bindtap="finish">验证并绑定</button>
+          <button class="primary" loading="{{busy}}" disabled="{{busy || code.length !== 6}}" bindtap="finish">{{loginMode ? '验证并登录原账号' : '验证并绑定'}}</button>
           <button class="secondary-btn" bindtap="changeEmail" disabled="{{busy}}">更换邮箱或重新发送</button>
         </block>
       </block>
-      <button class="secondary-btn" bindtap="refresh" disabled="{{busy}}">刷新绑定状态</button>
+      <button wx:if="{{!loginMode}}" class="secondary-btn" bindtap="refresh" disabled="{{busy}}">刷新绑定状态</button>
     </block>
     <text wx:if="{{error}}" class="error">{{error}}</text><text wx:if="{{notice}}" class="notice">{{notice}}</text>
   </view>

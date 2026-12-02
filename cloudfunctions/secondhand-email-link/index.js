@@ -30,9 +30,9 @@ function authClient(env, key) {
           let code = 'AUTH_UNAVAILABLE', message = '账号服务未完成请求，请稍后重试';
           if (reason.startsWith('captcha_')) { code = reason; message = '请先完成图形验证'; }
           else if (res.statusCode === 409 || /already_exists|already_bound|already_used/.test(reason)) { code = 'ACCOUNT_CONFLICT'; message = '这个邮箱已关联其他账号'; }
-          else if (path === 'verification/verify' && res.statusCode < 500) { code = 'INVALID_CODE'; message = '验证码错误或已失效'; }
-          else if (res.statusCode === 401) { code = 'AUTH_REQUIRED'; message = '登录已过期，请重新进入'; }
           else if (res.statusCode === 429) { code = 'RATE_LIMITED'; message = '请求过于频繁，请稍后重试'; }
+          else if (res.statusCode === 401) { code = 'AUTH_REQUIRED'; message = '登录已过期，请重新进入'; }
+          else if (path === 'verification/verify' && res.statusCode < 500) { code = 'INVALID_CODE'; message = '验证码错误或已失效'; }
           reject(Object.assign(new Error(message), { code }));
         });
       });
@@ -53,6 +53,8 @@ function authClient(env, key) {
     // challenge before editing the signed-in user's basic info. The service owns
     // the challenge/address/subject association across these HTTP operations.
     send: (token, uid, email, captcha) => request('verification', 'POST', token, { email, usage: 'reauthentication' }, uid, captcha),
+    sendLogin: (uid, email, captcha) => request('verification', 'POST', key, { target: 'ANY', email }, uid, captcha),
+    signIn: (uid, verification_token) => request('signin', 'POST', key, { verification_token }, uid),
     verify: (uid, verification_id, verification_code) => request('verification/verify', 'POST', key, { verification_id, verification_code }, uid),
     setVerifiedContact: (token, uid, email) => request('user/basic/edit', 'POST', token, { email }, uid),
     captcha: uid => request('captcha/data', 'POST', key, {}, uid),
@@ -62,7 +64,8 @@ function authClient(env, key) {
 
 const store = {
   async hasOriginal(openId) {
-    const result = await db.collection('user_profiles').where({ _id: openId }).limit(1).field({ _id: true }).get();
+    const result = await db.collection('user_profiles').where({ _id: openId }).limit(1).field({ _id: true, status: true }).get();
+    if (result.data[0]?.status === 'banned') fail('ACCOUNT_RESTRICTED', '账号已被限制使用');
     return result.data.length === 1;
   },
   async change(keys, update) {
@@ -101,7 +104,7 @@ exports.main = async event => {
     const data = await createLink({ auth, store })(event, { accessToken, openId: context.OPENID, appId: context.APPID });
     return { ok: true, data };
   } catch (error) {
-    const known = ['AUTH_REQUIRED','AUTH_UNAVAILABLE','ORIGINAL_ACCOUNT_REQUIRED','ACCOUNT_CONFLICT','IDENTITY_MISMATCH','INVALID_ACTION','INVALID_EMAIL','INVALID_CODE','CHALLENGE_EXPIRED','BINDING_BUSY','BINDING_UNCONFIRMED','RATE_LIMITED','captcha_required','captcha_invalid'];
+    const known = ['AUTH_REQUIRED','ACCOUNT_RESTRICTED','AUTH_UNAVAILABLE','ORIGINAL_ACCOUNT_REQUIRED','ACCOUNT_CONFLICT','IDENTITY_MISMATCH','INVALID_ACTION','INVALID_EMAIL','INVALID_CODE','CHALLENGE_EXPIRED','BINDING_BUSY','BINDING_UNCONFIRMED','RATE_LIMITED','captcha_required','captcha_invalid'];
     const safe = known.includes(error.code);
     return { ok: false, error: { code: safe ? error.code : 'LINK_UNAVAILABLE', message: safe ? error.message : '暂时无法连接账号服务，请稍后重试' } };
   }

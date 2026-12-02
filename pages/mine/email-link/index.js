@@ -11,7 +11,12 @@ const initial = () => ({ userId: '', email: '', code: '', attempt: '', emailLink
   busy: false, notice: '', error: '', captchaToken: '', captchaImage: '', captchaAnswer: '' });
 
 Page({
-  data: initial(),
+  data: { ...initial(), loginMode: false },
+  onLoad(options) {
+    const loginMode = options?.mode === 'login';
+    this.setData({ loginMode });
+    if (loginMode) wx.setNavigationBarTitle({ title: '邮箱登录' });
+  },
   onShow() {
     this._epoch = (this._epoch || 0) + 1;
     if (this._suspended) return this.open();
@@ -23,7 +28,7 @@ Page({
     this.forget();
   },
   onUnload() { this._suspended = null; this.forget(); },
-  forget() { this._epoch++; this._access = ''; this.setData(initial()); },
+  forget() { this._epoch++; this._access = ''; this._verifiedAccess = ''; this.setData(initial()); },
   input(e) {
     const key = e.currentTarget.dataset.key;
     if (['email', 'code', 'captchaAnswer'].includes(key)) this.setData({ [key]: e.detail.value });
@@ -47,7 +52,9 @@ Page({
   open() {
     const epoch = this._epoch;
     return this.run(async () => {
-      if (wx.getStorageSync('userSessionDisabled') || !userCloud.isSignedIn(wx.getStorageSync('userInfo'))) throw new Error('请用原微信账号重新登录');
+      if (!this.data.loginMode && (wx.getStorageSync('userSessionDisabled') || !userCloud.isSignedIn(wx.getStorageSync('userInfo')))) {
+        throw new Error('请用原微信账号重新登录');
+      }
       const { code } = await wx.login();
       if (epoch !== this._epoch) return;
       const { result } = await wx.cloud.callFunction({ name: functionName, data: { action: 'openWechat', code } });
@@ -57,7 +64,7 @@ Page({
       this._access = account.accessToken;
       const suspended = this._suspended;
       this._suspended = null;
-      const restore = suspended?.userId === account.userId && !account.emailLinked;
+      const restore = suspended?.userId === account.userId && (this.data.loginMode || !account.emailLinked);
       return { userId: account.userId, emailLinked: account.emailLinked === true, maskedEmail: account.maskedEmail,
         email: restore ? suspended.email : '', attempt: restore ? suspended.attempt : '' };
     });
@@ -83,8 +90,8 @@ Page({
           captchaToken = solved.captcha_token;
           if (!captchaToken) throw new Error('图形验证未通过');
         }
-        const result = await this.request('begin', { email, captchaToken });
-        if (result.emailLinked) return { emailLinked: true, maskedEmail: result.maskedEmail };
+        const result = await this.request(this.data.loginMode ? 'emailLoginBegin' : 'begin', { email, captchaToken });
+        if (!this.data.loginMode && result.emailLinked) return { emailLinked: true, maskedEmail: result.maskedEmail };
         if (!result.attempt) throw new Error('未收到验证码请求编号');
         return { attempt: result.attempt, captchaToken: '', captchaImage: '', captchaAnswer: '', notice: '验证码已发送，请查收邮件' };
       } catch (e) {
@@ -99,10 +106,35 @@ Page({
     return { captchaToken: r.token, captchaImage: r.data || r.image_base64, captchaAnswer: '', notice: '请先输入图中的字符' };
   },
   reloadCaptcha() { return this.run(() => this.captcha()); },
-  changeEmail() { if (!this.data.busy) this.setData({ attempt: '', code: '', captchaToken: '', captchaImage: '', captchaAnswer: '', error: '', notice: '' }); },
+  changeEmail() {
+    if (this.data.busy) return;
+    this._verifiedAccess = '';
+    this.setData({ attempt: '', code: '', captchaToken: '', captchaImage: '', captchaAnswer: '', error: '', notice: '' });
+  },
   finish() {
     return this.run(async () => {
       const { email, code, attempt } = this.data;
+      if (this.data.loginMode) {
+        const token = this._access;
+        const epoch = this._epoch;
+        if (!token || !attempt) throw new Error('请先核验身份并发送验证码');
+        if (this._verifiedAccess !== token) {
+          const verified = await this.request('emailLoginFinish', { email: email.trim(), code, attempt });
+          if (verified.emailLoginVerified !== true) throw new Error('邮箱登录未获确认，请重新验证');
+          this._verifiedAccess = token;
+        }
+        // dashboard.profile is a fresh, read-only projection for the current
+        // WeChat caller. user-api.get may create or update internal-test profiles.
+        const { profile } = await userCloud.getDashboard();
+        if (epoch !== this._epoch || this._access !== token) return;
+        if (!profile || profile.accountStatus !== 'active') throw new Error('原微信账号不可用，请检查账号状态');
+        if (!userCloud.isSignedIn({ ...profile, cloudSynced: true })) throw new Error('原微信资料尚未完成，请返回并通过微信登录补全资料');
+        getApp().acceptCloudProfile(profile, true);
+        wx.removeStorageSync('userSessionDisabled');
+        // Let the existing entry enforce consent and the post-login destination.
+        wx.reLaunch({ url: '/pages/auth/index' });
+        return;
+      }
       const result = await this.request('finish', { email: email.trim(), code, attempt });
       if (result.emailLinked !== true) throw new Error('云端尚未确认邮箱，请刷新绑定状态');
       return { emailLinked: true, maskedEmail: result.maskedEmail, email: '', code: '', attempt: '',

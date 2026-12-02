@@ -37,7 +37,8 @@ App({
     const pages = getCurrentPages();
     const current = pages && pages.length ? pages[pages.length - 1] : null;
     const route = current && current.route || '';
-    if (!route || route === 'pages/auth/index') return false;
+    if (!route || route === 'pages/auth/index' ||
+        (route === 'pages/mine/email-link/index' && current.options?.mode === 'login')) return false;
     const options = current.options || {};
     const query = Object.keys(options).map(key => (
       `${encodeURIComponent(key)}=${encodeURIComponent(options[key])}`
@@ -50,6 +51,9 @@ App({
   async syncUserProfile() {
     if (wx.getStorageSync('userSessionDisabled')) return null;
     const cachedUser = wx.getStorageSync('userInfo') || null;
+    // A fresh or signed-out installation must choose a login method before
+    // background profile sync can restore a native session on its own.
+    if (!cachedUser) return null;
     const lastSyncedAt = Number(this._profileSyncedAt || wx.getStorageSync(PROFILE_SYNC_KEY)) || 0;
     if (userCloud.isSignedIn(cachedUser) && userCloud.hasAcceptedPolicies(cachedUser) && lastSyncedAt && Date.now() - lastSyncedAt < PROFILE_SYNC_INTERVAL) {
       this.globalData.userInfo = cachedUser;

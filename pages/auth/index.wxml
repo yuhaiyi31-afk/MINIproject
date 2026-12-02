@@ -10,6 +10,13 @@
     <text class="checking-text">正在确认微信身份…</text>
   </view>
 
+  <view class="auth-card" wx:elif="{{step === 'methods'}}">
+    <text class="step-title">登录奥大小助手</text>
+    <button class="primary-button" bindtap="onEmailLogin">使用已绑定的邮箱登录</button>
+    <button class="wechat-button" bindtap="onWechatLogin">使用当前微信进入</button>
+    <text class="auth-rule">首次绑定邮箱，请先用原微信进入，在「我的 → 设置」中绑定。</text>
+  </view>
+
   <view class="auth-card" wx:elif="{{step === 'test-error'}}">
     <view class="step-copy">
       <text class="step-title">内测身份初始化失败</text>

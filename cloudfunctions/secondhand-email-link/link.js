@@ -10,26 +10,33 @@ function emailOf(value) {
   if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail('INVALID_EMAIL', '请输入有效的邮箱地址');
   return email;
 }
+function verifiedEmail(profile) {
+  if (!profile.email) return false;
+  if (typeof profile.email_verified === 'boolean') return profile.email_verified;
+  return Array.isArray(profile.providers) && profile.providers.some(p =>
+    p.id === 'email' && typeof p.provider_user_id === 'string' &&
+    p.provider_user_id.toLowerCase() === profile.email.toLowerCase());
+}
 function status(profile) {
   const email = profile.email || '';
   const at = email.indexOf('@');
-  return { userId: profile.sub, emailAvailable: true, emailLinked: !!email && profile.email_verified === true,
+  return { userId: profile.sub, emailAvailable: true, emailLinked: verifiedEmail(profile),
     maskedEmail: at > 0 ? email.slice(0, 1) + '***' + email.slice(at) : '' };
 }
 function sameEmail(profile, email) {
   if (!profile.email) return false;
   if (String(profile.email).toLowerCase() !== email) fail('ACCOUNT_CONFLICT', '当前账号已登记其他邮箱，无法覆盖');
-  return profile.email_verified === true;
+  return verifiedEmail(profile);
 }
 const expired = () => fail('CHALLENGE_EXPIRED', '验证码已失效，请重新发送');
 const occupied = () => fail('ACCOUNT_CONFLICT', '这个邮箱已关联其他账号，无法绑定');
 const inFlight = () => fail('BINDING_BUSY', '上一条绑定请求正在处理，请稍后刷新');
 
-function createLink({ auth, store, clock = Date.now, random = () => randomBytes(18).toString('hex') }) {
+function createLink({ auth, store, originalAppId = 'wx8ddcae156fbdc583', clock = Date.now, random = () => randomBytes(18).toString('hex') }) {
   return async function handle(input, caller) {
     if (input.action === 'openWechat') {
       // OPENID and APPID come exclusively from the native cloud invocation context.
-      if (!caller.openId || !caller.appId || !input.code) fail('AUTH_REQUIRED', '请在原微信小程序中重新授权');
+      if (!caller.openId || caller.appId !== originalAppId || !input.code) fail('AUTH_REQUIRED', '请在原微信小程序中重新授权');
       if (!await store.hasOriginal(caller.openId)) fail('ORIGINAL_ACCOUNT_REQUIRED', '未找到原微信账号。请用已绑定邮箱或原用户名登录');
       const session = await auth.wechat(caller.appId, input.code, caller.openId);
       const profile = await auth.me(session.access_token, caller.openId);
@@ -49,15 +56,22 @@ function createLink({ auth, store, clock = Date.now, random = () => randomBytes(
     const profile = await auth.me(bearer);
     const uid = profile.sub;
     if (!uid || typeof uid !== 'string') fail('AUTH_REQUIRED', '无法核对账号编号');
+    const legacy = Array.isArray(profile.providers) && profile.providers.find(p => p.id === originalAppId && p.provider_user_id);
+    const hasOriginal = legacy && await store.hasOriginal(legacy.provider_user_id);
     if (input.action === 'status') return status(profile);
-    const userKey = 'u-' + digest(uid);
+    const emailLogin = input.action === 'emailLoginBegin' || input.action === 'emailLoginFinish';
+    const userKey = (emailLogin ? 'l-' : 'u-') + digest(uid);
     if (input.action === 'captcha') return { ...await auth.captcha(uid), userId: uid };
     if (input.action === 'verifyCaptcha') return { ...await auth.verifyCaptcha(uid, input.token, input.answer), userId: uid };
-    if (!['begin', 'finish'].includes(input.action)) fail('INVALID_ACTION', '不支持的账号操作');
+    if (!emailLogin && !['begin', 'finish'].includes(input.action)) fail('INVALID_ACTION', '不支持的账号操作');
     const email = emailOf(input.email);
-    if (sameEmail(profile, email)) return status(profile);
+    if (emailLogin) {
+      if (!hasOriginal || !verifiedEmail(profile) || profile.email.toLowerCase() !== email) {
+        fail('IDENTITY_MISMATCH', '请使用当前微信账号已验证的邮箱');
+      }
+    } else if (sameEmail(profile, email)) return status(profile);
     const emailKey = 'e-' + digest(email);
-    if (input.action === 'begin') {
+    if (input.action === 'begin' || input.action === 'emailLoginBegin') {
       const attempt = random();
       // Reserve before sending so a concurrent/stale response cannot replace a newer attempt.
       await store.change([userKey], ([last], put) => {
@@ -65,7 +79,8 @@ function createLink({ auth, store, clock = Date.now, random = () => randomBytes(
         put(userKey, { attempt, emailKey, phase: 'sending', leaseUntil: clock() + lease, expires: clock() + ttl });
       });
       try {
-        const sent = await auth.send(bearer, uid, email, input.captchaToken);
+        const sent = emailLogin ? await auth.sendLogin(uid, email, input.captchaToken)
+          : await auth.send(bearer, uid, email, input.captchaToken);
         if (!sent.verification_id) fail('AUTH_UNAVAILABLE', '邮箱服务未返回验证码请求编号');
         await store.change([userKey], ([row], put) => {
           if (row?.attempt !== attempt) expired();
@@ -91,6 +106,18 @@ function createLink({ auth, store, clock = Date.now, random = () => randomBytes(
       const receipt = await auth.verify(uid, challenge.verificationId, input.code);
       if (!receipt.verification_token) fail('INVALID_CODE', '邮箱验证码未通过验证');
       proved = true;
+      if (emailLogin) {
+        // This grant only signs an existing address in. Never register an email
+        // here or return credentials for a different original WeChat user.
+        const signed = await auth.signIn(uid, receipt.verification_token);
+        if (!signed.access_token || signed.sub !== uid) fail('IDENTITY_MISMATCH', '邮箱登录的账号与原微信账号不一致');
+        const owner = await auth.me(signed.access_token, uid);
+        if (owner.sub !== uid || !verifiedEmail(owner) || owner.email.toLowerCase() !== email ||
+            !owner.providers?.some(p => p.id === originalAppId && p.provider_user_id === legacy.provider_user_id)) {
+          fail('IDENTITY_MISMATCH', '邮箱与原微信账号未能核对');
+        }
+        return { userId: uid, emailLoginVerified: true };
+      }
       if (challenge.occupied) occupied();
       // Only a verified target can reserve an address. A second UID cannot win a simultaneous bind.
       await store.change([userKey, emailKey], ([row, lock], put) => {

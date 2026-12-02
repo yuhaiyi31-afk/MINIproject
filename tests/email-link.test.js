@@ -38,11 +38,11 @@ function fixture() {
     for (const [k, value] of pending) value ? db.set(k, value) : db.delete(k);
     return result;
   } };
-  const handle = createLink({ auth, store, clock: () => ticks });
+  const handle = createLink({ auth, store, originalAppId: 'wx-mini', clock: () => ticks });
   const invoke = (action, token, value = {}) => handle({ ...value, action }, { accessToken: token });
   const begin = (token, email) => invoke('begin', token, { email });
   const finish = (token, email, attempt, code = '123456') => invoke('finish', token, { email, attempt, code });
-  return { handle, invoke, begin, finish, auth, profiles, edits, db, historical, advance: value => { ticks += value; },
+  return { handle, invoke, begin, finish, auth, store, profiles, edits, db, historical, advance: value => { ticks += value; },
     verifyEmail: flag => { confirmed = flag; }, issueFlag: flag => { issueFlag = flag; } };
 }
 const rejects = (promise, code) => assert.rejects(promise, e => e.code === code);
@@ -157,4 +157,39 @@ test('an unrelated account and an email-only newcomer cannot bootstrap another W
   assert.equal(calls, 0);
   await rejects(f.handle(input, { openId: 'old-openid', appId: 'wx-mini' }), 'IDENTITY_MISMATCH');
   assert.equal(calls, 1);
+});
+
+test('original native email sign-in rechecks a distinct OTP login grant and never edits the contact', async () => {
+  const f = fixture(), email = 'owner@example.invalid';
+  Object.assign(f.profiles.first, { email, email_verified: true });
+  f.auth.sendLogin = (subject, target) => f.auth.send('first', subject, target);
+  let wrong = true;
+  f.auth.signIn = async () => wrong ? { sub: 'other', access_token: 'second' } : { sub: 'original', access_token: 'first' };
+  const begin = () => f.invoke('emailLoginBegin', 'first', { email });
+  const finish = (attempt, code = '123456') => f.invoke('emailLoginFinish', 'first', { attempt, email, code });
+  await rejects(f.invoke('emailLoginBegin', 'first', { email: 'taken@example.invalid' }), 'IDENTITY_MISMATCH');
+  const a = await begin();
+  await rejects(finish(a.attempt, '000000'), 'INVALID_CODE');
+  await rejects(finish(a.attempt), 'IDENTITY_MISMATCH');
+  wrong = false;
+  const b = await begin();
+  assert.deepEqual(await finish(b.attempt), { userId: 'original', emailLoginVerified: true });
+  await rejects(finish(b.attempt), 'CHALLENGE_EXPIRED');
+  assert.deepEqual(f.edits, []);
+});
+test('authoritative matching email provider can confirm a missing verification flag but cannot override false', async () => {
+  const f = fixture(), p = f.profiles.first;
+  p.email = 'owner@example.invalid';
+  assert.equal((await f.invoke('status', 'first')).emailLinked, false);
+  p.providers.push({ id: 'email', provider_user_id: 'OWNER@example.invalid' });
+  assert.equal((await f.invoke('status', 'first')).emailLinked, true);
+  p.email_verified = false;
+  assert.equal((await f.invoke('status', 'first')).emailLinked, false);
+});
+test('the original account restriction blocks bootstrap and further account operations', async () => {
+  const f = fixture();
+  f.store.hasOriginal = async () => { throw Object.assign(new Error('restricted'), { code: 'ACCOUNT_RESTRICTED' }); };
+  await rejects(f.handle({ action: 'openWechat', code: 'code' }, { openId: 'old-openid', appId: 'wx-mini' }), 'ACCOUNT_RESTRICTED');
+  for (const action of ['begin','finish','emailLoginBegin','status']) await rejects(f.invoke(action, 'first', { email: 'new@example.invalid' }), 'ACCOUNT_RESTRICTED');
+  assert.deepEqual(f.edits, []);
 });
