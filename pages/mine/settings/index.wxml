@@ -5,6 +5,8 @@
   </view>
 
   <view class="settings-card">
+    <view class="settings-row" wx:if="{{isLoggedIn}}" bindtap="onEmailLink"><text>绑定登录邮箱</text><text class="arrow">→</text></view>
+    <view class="divider" wx:if="{{isLoggedIn}}"></view>
     <view class="settings-row" bindtap="onBlockedUsers" wx:if="{{isLoggedIn}}"><text>已拉黑用户</text><text class="arrow">→</text></view>
     <view class="divider" wx:if="{{isLoggedIn}}"></view>
     <view class="settings-row" bindtap="onClearCache"><text>清理本地缓存</text><text class="arrow">→</text></view>

@@ -15,6 +15,8 @@ Page({
     }
   },
 
+  onEmailLink() { wx.navigateTo({ url: '/pages/mine/email-link/index' }); },
+
   onLogout: function() {
     var that = this;
     wx.showModal({

@@ -9,6 +9,7 @@
     "pages/mine/collection-list/index",
     "pages/mine/messages/index",
     "pages/mine/settings/index",
+    "pages/mine/email-link/index",
     "pages/mine/blocked-users/index",
     "pages/policies/index",
     "pages/admin/index",
