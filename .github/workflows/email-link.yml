@@ -10,4 +10,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --check cloudfunctions/secondhand-email-link/index.js && node --test tests/email-link.test.js tests/native-email-login.test.js
+      - run: node --check cloudfunctions/secondhand-email-link/index.js && node --test tests/*.test.js

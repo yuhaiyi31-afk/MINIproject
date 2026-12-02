@@ -226,3 +226,114 @@ test('the native route guard allows only the login variant while signed out', ()
   assert.deepEqual(calls, ['/pages/auth/index']);
   assert.equal(storage.get('postLoginRouteV1'), '/pages/mine/email-link/index');
 });
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function nativeSession() {
+  const original = { nickName: 'Original', avatarUrl: 'cloud://old', identityConfirmed: true };
+  const storage = new Map([['userInfo', original]]), timers = [], calls = [];
+  const wx = { getStorageSync: key => storage.get(key), setStorageSync: (key, value) => storage.set(key, value),
+    removeStorageSync: key => storage.delete(key), showToast() {}, reLaunch() {},
+    showModal: ({ success }) => success({ confirm: true }),
+    cloud: { callFunction({ data }) {
+      const reply = deferred(); calls.push({ action: data.action, reply }); return reply.promise;
+    }, uploadFile() { assert.fail('Unexpected upload'); } }
+  };
+  const ctx = { wx, setTimeout: work => timers.push(work), getApp: () => app,
+    require: name => name.includes('market-cloud') ? market : name.includes('user-cloud') ? users : {} };
+  function loadUtility(relative) {
+    const mod = { exports: {} };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', relative), 'utf8'),
+      { ...ctx, module: mod, require: name => require(path.join(__dirname, '../utils', name)) });
+    return mod.exports;
+  }
+  const users = loadUtility('utils/user-cloud.js'), market = loadUtility('utils/market-cloud.js');
+  const app = loadEntry('app.js', ctx), settings = loadEntry('pages/mine/settings/index.js', ctx);
+  const mine = loadEntry('pages/mine/index/index.js', ctx);
+  return { app, wx, storage, calls, timers, users, market, mine, original,
+    logout: () => settings.onLogout(),
+    signin: profile => { storage.delete('userSessionDisabled'); storage.set('userInfo', profile); }
+  };
+}
+
+test('logout discards in-flight profile reads even after sign-in and keeps the new refresh in flight', async () => {
+  const s = nativeSession(), next = { ...s.original, nickName: 'Next' };
+  const old = s.app.syncUserProfile();
+  s.logout();
+  assert.equal(await s.app.syncUserProfile(), null);
+  s.signin(next);
+  const fresh = s.app.syncUserProfile();
+  s.calls[0].reply.resolve({ result: { ok: true, profile: { ...s.original, avatarUrl: 'wxfile://stale' } } });
+  assert.equal(await old, null);
+  assert.equal(s.storage.get('userInfo'), next);
+  const duplicate = s.app.syncUserProfile();
+  assert.deepEqual(s.calls.map(call => call.action), ['get', 'get']);
+  s.calls[1].reply.resolve({ result: { ok: true, profile: next } });
+  assert.equal(await fresh, next); assert.equal(await duplicate, next);
+  assert.equal(s.storage.get('userInfo').nickName, 'Next');
+});
+
+test('dashboard results arriving after logout do not restore a profile, counters or admin state', async () => {
+  const s = nativeSession();
+  Object.assign(s.original, { cloudSynced: true, phoneBound: true });
+  const old = s.mine.refreshStats(true);
+  s.logout(); s.signin({ ...s.original, nickName: 'Current' });
+  const fresh = s.mine.refreshStats(true);
+  s.calls[0].reply.resolve({ result: { ok: true, profile: s.original, stats: { mineCount: 999 }, permissions: { isAdmin: true } } });
+  await old;
+  assert.equal(s.storage.get('userInfo').nickName, 'Current');
+  assert.equal(s.storage.has('mineStatsCacheV1'), false);
+  assert.equal(s.mine.data.isAdmin, false);
+  s.calls[1].reply.resolve({ result: { ok: true, profile: s.storage.get('userInfo'), stats: { mineCount: 2 } } });
+  await fresh;
+  assert.equal(s.mine.data.myServicesCount, 2);
+});
+
+test('a maintenance timer queued before logout cannot run for a newly signed-in user', async () => {
+  const s = nativeSession();
+  s.app.scheduleMaintenance();
+  s.logout(); s.signin(s.original); s.app.scheduleMaintenance();
+  await s.timers.shift()();
+  assert.equal(s.calls.length, 0);
+  s.app.scheduleMaintenance();
+  assert.equal(s.timers.length, 1, 'the earlier callback must preserve the current scheduled repair');
+  const current = s.timers.shift()();
+  assert.equal(s.calls[0].action, 'mineMedia');
+  s.calls[0].reply.resolve({ result: { ok: true, items: [] } });
+  await current;
+  assert.equal(s.storage.get('temporaryCloudMediaMigrationV1'), true);
+});
+
+test('in-flight media lookup and image upload cannot start repair writes after a session change', async () => {
+  const s = nativeSession();
+  s.app.scheduleMaintenance();
+  const repairing = s.timers.shift()();
+  s.logout(); s.signin(s.original);
+  s.calls[0].reply.resolve({ result: { ok: true, items: [{ _id: 'old', images: ['wxfile://old'] }] } });
+  await repairing;
+  assert.deepEqual(s.calls.map(call => call.action), ['mineMedia']);
+  assert.equal(s.storage.has('temporaryCloudMediaMigrationV1'), false);
+  const started = deferred(), uploaded = deferred();
+  s.wx.cloud.uploadFile = () => { started.resolve(); return uploaded.promise; };
+  const saving = s.market.saveItem({ id: 'old', images: ['wxfile://photo'] }, 'old');
+  await started.promise;
+  s.logout(); s.signin(s.original);
+  uploaded.resolve({ fileID: 'cloud://old-file' });
+  await assert.rejects(saving, /账号已变更/);
+  assert.deepEqual(s.calls.map(call => call.action), ['mineMedia']);
+});
+
+test('a profile avatar upload that completes after logout cannot start a profile save', async () => {
+  const s = nativeSession(), started = deferred(), uploaded = deferred();
+  s.wx.cloud.uploadFile = () => { started.resolve(); return uploaded.promise; };
+  const save = s.users.saveProfile({ nickName: 'Old', avatarUrl: 'wxfile://old' }, s.app.sessionVersion);
+  await started.promise;
+  s.logout(); s.signin(s.original);
+  uploaded.resolve({ fileID: 'cloud://old-avatar' });
+  await assert.rejects(save, /账号已变更/);
+  assert.equal(s.calls.length, 0);
+});

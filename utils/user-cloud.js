@@ -33,7 +33,11 @@ function getExtension(path) {
   return match ? match[0].toLowerCase() : '.jpg';
 }
 
-async function uploadAvatar(path) {
+function requireProfileSession(version) {
+  if (version !== undefined && !getApp().isCurrentSession(version)) throw new Error('账号已变更，请重新操作');
+}
+
+async function uploadAvatar(path, version) {
   if (!path || isRemotePath(path)) return path || '';
   ensureCloud();
   let uploadPath = path;
@@ -56,6 +60,7 @@ async function uploadAvatar(path) {
     } catch (error) { /* 压缩失败时上传原头像，登录流程不受影响 */ }
   }
   const cloudPath = `users/avatars/${Date.now()}-${Math.random().toString(36).slice(2, 10)}${getExtension(uploadPath)}`;
+  requireProfileSession(version);
   const result = await wx.cloud.uploadFile({ cloudPath, filePath: uploadPath });
   if (!result || !result.fileID) throw new Error('头像上传失败');
   return result.fileID;
@@ -92,14 +97,17 @@ async function getDashboard() {
   };
 }
 
-async function saveProfile(profile) {
-  const avatarUrl = await uploadAvatar(profile && profile.avatarUrl);
+async function saveProfile(profile, version) {
+  requireProfileSession(version);
+  const avatarUrl = await uploadAvatar(profile && profile.avatarUrl, version);
+  requireProfileSession(version);
   const result = await call('save', {
     profile: {
       nickName: profile && profile.nickName,
       avatarUrl
     }
   });
+  requireProfileSession(version);
   return result.profile;
 }
 

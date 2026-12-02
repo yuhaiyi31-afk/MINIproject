@@ -1,64 +1,73 @@
 const FUNCTION_NAME = 'market-api';
 const priceFormat = require('./price-format');
-const CACHE_PREFIX = 'marketCloudCacheV1:';
+const userCloud = require('./user-cloud');
 const DEFAULT_CACHE_MAX_AGE = 30 * 60 * 1000;
 const DETAIL_CACHE_MAX_AGE = 2 * 60 * 1000;
 const FAVORITE_CACHE_MAX_AGE = 5 * 60 * 1000;
 const FULL_IMAGE_MAX_SIDE = 1600;
 const THUMBNAIL_MAX_SIDE = 640;
-const memoryCache = Object.create(null);
-const inflightCalls = Object.create(null);
-const pendingSaves = Object.create(null);
+let marketCache;
+let pendingSaves = Object.create(null);
+let pendingSavesVersion;
+
+function requireSession(version) {
+  if (!getApp().isCurrentSession(version)) throw new Error('账号已变更，请重新操作');
+}
 
 function cacheKey(type, parts) {
-  return `${CACHE_PREFIX}${type}:${(parts || []).map(value => encodeURIComponent(String(value || ''))).join(':')}`;
+  return `${type}:${(parts || []).map(value => encodeURIComponent(String(value ?? ''))).join(':')}`;
+}
+
+function currentCache() {
+  const app = getApp();
+  const version = app.sessionVersion;
+  const signedIn = app.isCurrentSession(version) && userCloud.isSignedIn(wx.getStorageSync('userInfo'));
+  if (!marketCache || marketCache.version !== version || marketCache.signedIn !== signedIn) {
+    marketCache = { version, signedIn, values: new Map(), pending: new Map() };
+  }
+  return marketCache;
+}
+
+function requireCache(scope) {
+  if (currentCache() !== scope) throw new Error('账号已变更，请重新操作');
 }
 
 function readCache(key, maxAge) {
-  let cached = memoryCache[key];
-  if (!cached) {
-    try { cached = wx.getStorageSync(key); } catch (error) { cached = null; }
-    if (cached && cached.savedAt) memoryCache[key] = cached;
-  }
-  if (!cached || !cached.savedAt || Date.now() - cached.savedAt > (maxAge || DEFAULT_CACHE_MAX_AGE)) return null;
-  return Object.prototype.hasOwnProperty.call(cached, 'value') ? cached.value : null;
-}
-
-function writeCache(key, value) {
-  const cached = { savedAt: Date.now(), value };
-  memoryCache[key] = cached;
-  try { wx.setStorageSync(key, cached); } catch (error) { /* 内存缓存仍然可用 */ }
+  const cached = currentCache().values.get(key);
+  if (!cached || Date.now() - cached.savedAt > (maxAge || DEFAULT_CACHE_MAX_AGE)) return null;
+  return cached.value;
 }
 
 function clearListCaches() {
-  Object.keys(memoryCache).forEach(key => {
-    if (key.includes(`${CACHE_PREFIX}list:`) || key.includes(`${CACHE_PREFIX}browse:`) || key.includes(`${CACHE_PREFIX}services:`)) delete memoryCache[key];
-  });
-  try {
-    const keys = (wx.getStorageInfoSync().keys || []).filter(key => (
-      key.includes(`${CACHE_PREFIX}list:`) || key.includes(`${CACHE_PREFIX}browse:`) || key.includes(`${CACHE_PREFIX}services:`)
-    ));
-    keys.forEach(key => wx.removeStorageSync(key));
-  } catch (error) { /* 忽略缓存清理失败 */ }
-}
-
-function clearCache(key) {
-  delete memoryCache[key];
-  try { wx.removeStorageSync(key); } catch (error) { /* 忽略缓存清理失败 */ }
+  const scope = currentCache();
+  for (const entries of [scope.values, scope.pending]) {
+    for (const key of entries.keys()) {
+      if (/^(list|browse|services):/.test(key)) entries.delete(key);
+    }
+  }
 }
 
 function clearItemCache(id) {
   if (!id) return;
-  clearCache(cacheKey('detail', [id]));
+  const scope = currentCache(), key = cacheKey('detail', [id]);
+  scope.values.delete(key);
+  scope.pending.delete(key);
 }
 
-async function coalesce(key, loader) {
-  if (!inflightCalls[key]) inflightCalls[key] = Promise.resolve().then(loader);
-  try {
-    return await inflightCalls[key];
-  } finally {
-    delete inflightCalls[key];
-  }
+function refreshCached(key, loader) {
+  const scope = currentCache();
+  if (scope.pending.has(key)) return scope.pending.get(key);
+  const pending = (async () => {
+    const value = await loader();
+    requireCache(scope);
+    if (scope.pending.get(key) === pending) {
+      if (value == null) scope.values.delete(key);
+      else scope.values.set(key, { value, savedAt: Date.now() });
+    }
+    return value;
+  })().finally(() => { if (scope.pending.get(key) === pending) scope.pending.delete(key); });
+  scope.pending.set(key, pending);
+  return pending;
 }
 
 function ensureCloud() {
@@ -69,10 +78,12 @@ function ensureCloud() {
 
 async function call(action, data) {
   ensureCloud();
+  const scope = currentCache();
   const response = await wx.cloud.callFunction({
     name: FUNCTION_NAME,
     data: { action, ...(data || {}) }
   });
+  requireCache(scope);
   const result = response && response.result;
   if (!result || result.ok !== true) throw new Error((result && result.message) || '云服务返回异常');
   return result;
@@ -159,15 +170,17 @@ async function uploadOne(path, folder, fallbackExtension, fileKey) {
   return result.fileID;
 }
 
-async function deleteUploadedFiles(fileIds) {
+async function deleteUploadedFiles(fileIds, version) {
   if (!wx.cloud || !wx.cloud.deleteFile) return;
   const values = Array.from(new Set((fileIds || []).filter(value => /^cloud:\/\//i.test(String(value || '')))));
   for (let index = 0; index < values.length; index += 50) {
+    if (!getApp().isCurrentSession(version)) return;
     try { await wx.cloud.deleteFile({ fileList: values.slice(index, index + 50) }); } catch (error) { /* 云端仍会继续清理已保存商品的旧媒体 */ }
   }
 }
 
-async function uploadTracked(path, folder, fallbackExtension, uploadedFiles, fileKey) {
+async function uploadTracked(path, folder, fallbackExtension, uploadedFiles, fileKey, version) {
+  requireSession(version);
   const alreadyUploaded = isUploaded(path);
   const fileId = await uploadOne(path, folder, fallbackExtension, fileKey);
   if (!alreadyUploaded && /^cloud:\/\//i.test(String(fileId || ''))) uploadedFiles.push(fileId);
@@ -204,7 +217,7 @@ async function compressImage(path, maxSide, quality) {
   }
 }
 
-async function uploadImages(images, uploadedFiles, uploadKey) {
+async function uploadImages(images, uploadedFiles, uploadKey, version) {
   const source = (images || []).slice(0, 9);
   const result = [];
   for (let index = 0; index < source.length; index += 3) {
@@ -214,7 +227,7 @@ async function uploadImages(images, uploadedFiles, uploadKey) {
         'market/images',
         '.jpg',
         uploadedFiles,
-        `${uploadKey}-image-${index + batchIndex}`
+        `${uploadKey}-image-${index + batchIndex}`, version
       )
     ));
     const settled = await Promise.all(tasks.map(task => task.then(
@@ -228,7 +241,7 @@ async function uploadImages(images, uploadedFiles, uploadKey) {
   return result;
 }
 
-async function uploadThumbnail(path, uploadedFiles, uploadKey) {
+async function uploadThumbnail(path, uploadedFiles, uploadKey, version) {
   if (!path) return '';
   let sourcePath = path;
   if (isUploaded(path)) {
@@ -246,10 +259,15 @@ async function uploadThumbnail(path, uploadedFiles, uploadKey) {
   }
   if (isUploaded(sourcePath)) return path;
   const thumbnail = await compressImage(sourcePath, THUMBNAIL_MAX_SIDE, 68);
-  return uploadTracked(thumbnail, 'market/thumbnails', '.jpg', uploadedFiles, `${uploadKey}-thumbnail`);
+  return uploadTracked(thumbnail, 'market/thumbnails', '.jpg', uploadedFiles, `${uploadKey}-thumbnail`, version);
 }
 
-async function saveItem(item, editId) {
+async function saveItem(item, editId, version = getApp().sessionVersion) {
+  requireSession(version);
+  if (pendingSavesVersion !== version) {
+    pendingSavesVersion = version;
+    pendingSaves = Object.create(null);
+  }
   const sourceImages = (item.images || []).slice(0, 9);
   const clientRequestId = String(
     item.clientRequestId || (item.id ? `legacy_${item.id}` : `publish_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`)
@@ -260,6 +278,7 @@ async function saveItem(item, editId) {
     const pendingResult = await call(editId ? 'update' : 'publish', editId
       ? { id: editId, item: pendingSaves[pendingKey] }
       : { item: pendingSaves[pendingKey] });
+    requireSession(version);
     delete pendingSaves[pendingKey];
     clearListCaches();
     clearItemCache(editId || pendingResult.id);
@@ -269,16 +288,18 @@ async function saveItem(item, editId) {
   const uploadedFiles = [];
   let uploadsComplete = false;
   try {
-    const images = await uploadImages(sourceImages, uploadedFiles, uploadKey);
+    const images = await uploadImages(sourceImages, uploadedFiles, uploadKey, version);
+    requireSession(version);
     const canReuseThumbnail = item.thumbnail
       && isUploaded(item.thumbnail)
       && String(sourceImages[0] || '') === String(item.thumbnailSource || '');
     const thumbnail = canReuseThumbnail
       ? item.thumbnail
-      : await uploadThumbnail(sourceImages[0], uploadedFiles, uploadKey) || images[0] || '';
+      : await uploadThumbnail(sourceImages[0], uploadedFiles, uploadKey, version) || images[0] || '';
     const videoPath = item.videoPath
-      ? await uploadTracked(item.videoPath, 'market/videos', '.mp4', uploadedFiles, `${uploadKey}-video`)
+      ? await uploadTracked(item.videoPath, 'market/videos', '.mp4', uploadedFiles, `${uploadKey}-video`, version)
       : '';
+    requireSession(version);
     uploadsComplete = true;
     const payload = {
       ...item,
@@ -292,6 +313,7 @@ async function saveItem(item, editId) {
     delete payload.publisherAvatar;
     pendingSaves[pendingKey] = payload;
     const result = await call(editId ? 'update' : 'publish', editId ? { id: editId, item: payload } : { item: payload });
+    requireSession(version);
     delete pendingSaves[pendingKey];
     clearListCaches();
     clearItemCache(editId || result.id);
@@ -299,7 +321,7 @@ async function saveItem(item, editId) {
     return result.id;
   } catch (error) {
     // 只清理尚未提交给云函数的上传；提交后的网络错误可能实际已保存，不能贸然删除。
-    if (!uploadsComplete) await deleteUploadedFiles(uploadedFiles);
+    if (!uploadsComplete) await deleteUploadedFiles(uploadedFiles, version);
     throw error;
   }
 }
@@ -313,15 +335,13 @@ async function listItems(skip, limit) {
   const offset = skip || 0;
   const pageSize = limit || 20;
   const key = cacheKey('list', [offset, pageSize]);
-  return coalesce(key, async () => {
+  return refreshCached(key, async () => {
     const result = await call('list', { skip: offset, limit: pageSize });
-    const page = {
+    return {
       items: (result.items || []).map(normalizeItem).filter(Boolean),
       hasMore: !!result.hasMore,
       nextSkip: Number(result.nextSkip) || 0
     };
-    writeCache(key, page);
-    return page;
   });
 }
 
@@ -340,15 +360,13 @@ async function browseItems(filters, skip, limit) {
   const offset = Number(skip) || 0;
   const pageSize = Number(limit) || 20;
   const key = browseCacheKey(input, offset, pageSize);
-  return coalesce(key, async () => {
+  return refreshCached(key, async () => {
     const result = await call('browse', { ...input, skip: offset, limit: pageSize });
-    const page = {
+    return {
       items: (result.items || []).map(normalizeItem).filter(Boolean),
       hasMore: !!result.hasMore,
       nextSkip: Number(result.nextSkip) || 0
     };
-    writeCache(key, page);
-    return page;
   });
 }
 
@@ -365,15 +383,13 @@ async function listServices(category, skip, limit) {
   const offset = skip || 0;
   const pageSize = limit || 20;
   const key = cacheKey('services', [categoryValue, offset, pageSize]);
-  return coalesce(key, async () => {
+  return refreshCached(key, async () => {
     const result = await call('listServices', { category: categoryValue, skip: offset, limit: pageSize });
-    const page = {
+    return {
       items: (result.items || []).map(normalizeItem).filter(Boolean),
       hasMore: !!result.hasMore,
       nextSkip: Number(result.nextSkip) || 0
     };
-    writeCache(key, page);
-    return page;
   });
 }
 
@@ -408,21 +424,25 @@ async function isFavorited(id) {
   const key = cacheKey('favorite', [id]);
   const cached = readCache(key, FAVORITE_CACHE_MAX_AGE);
   if (cached !== null) return !!cached;
-  const result = await call('isFavorite', { id });
-  const favorited = !!result.favorited;
-  writeCache(key, favorited);
-  return favorited;
+  return refreshCached(key, async () => !!(await call('isFavorite', { id })).favorited);
 }
 
 async function toggleFavorite(id, favorited) {
+  const scope = currentCache(), key = cacheKey('favorite', [id]);
+  requireSession(scope.version);
   const result = await call('toggleFavorite', { id, favorited: !!favorited });
-  writeCache(cacheKey('favorite', [id]), !!result.favorited);
+  requireCache(scope);
+  scope.pending.delete(key);
+  scope.values.set(key, { value: !!result.favorited, savedAt: Date.now() });
   try { wx.removeStorageSync('mineStatsCacheV1'); } catch (error) { /* 忽略缓存清理失败 */ }
   return !!result.favorited;
 }
 
 async function repairMineTemporaryMedia() {
+  const version = getApp().sessionVersion;
+  requireSession(version);
   const result = await call('mineMedia');
+  requireSession(version);
   const items = (result.items || []).map(normalizeItem).filter(Boolean);
   const temporaryItems = items.filter(item => (
     (item.images || []).some(isTemporaryPath) || isTemporaryPath(item.videoPath)
@@ -430,8 +450,9 @@ async function repairMineTemporaryMedia() {
   let repaired = 0;
   let failed = 0;
   for (const item of temporaryItems) {
+    requireSession(version);
     try {
-      await saveItem(item, item.id);
+      await saveItem(item, item.id, version);
       repaired += 1;
     } catch (error) {
       failed += 1;
@@ -448,17 +469,12 @@ async function getItem(id, options) {
     const cached = readCache(key, DETAIL_CACHE_MAX_AGE);
     if (cached) return cached;
   }
-  const result = await call('get', { id });
-  const item = normalizeItem(result.item);
-  if (item) writeCache(key, item);
-  return item;
+  return refreshCached(key, async () => normalizeItem((await call('get', { id })).item));
 }
 
 async function getOwnedItem(id) {
   const result = await call('getOwned', { id });
-  const item = normalizeItem(result.item);
-  if (item) writeCache(cacheKey('detail', [id]), item);
-  return item;
+  return normalizeItem(result.item);
 }
 
 async function unlistItem(id) {
