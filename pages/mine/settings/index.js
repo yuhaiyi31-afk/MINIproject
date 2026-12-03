@@ -15,6 +15,8 @@ Page({
     }
   },
 
+  onEmailLink() { wx.navigateTo({ url: '/pages/mine/email-link/index' }); },
+
   onLogout: function() {
     var that = this;
     wx.showModal({
@@ -22,17 +24,10 @@ Page({
       content: "确定退出登录？",
       success: function(res) {
         if (res.confirm) {
-          wx.removeStorageSync("userInfo");
-          wx.setStorageSync("userSessionDisabled", true);
-          wx.removeStorageSync("userProfileSyncedAtV2");
-          wx.removeStorageSync("mineStatsCacheV1");
-          getApp().globalData.userInfo = null;
-          getApp()._profileSyncedAt = 0;
+          getApp().endSession();
           that.setData({ isLoggedIn: false, nickName: "" });
           wx.showToast({ title: "已退出", icon: "none" });
-          setTimeout(function() {
-            wx.reLaunch({ url: "/pages/auth/index" });
-          }, 1000);
+          wx.reLaunch({ url: "/pages/auth/index" });
         }
       }
     });

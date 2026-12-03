@@ -24,8 +24,17 @@ Page({
   },
 
   onLoad() {
-    this.loadIdentity();
+    const cached = wx.getStorageSync('userInfo');
+    if (wx.getStorageSync('userSessionDisabled') || !userCloud.isSignedIn(cached)) {
+      this.setData({ checking: false, step: 'methods' });
+      return;
+    }
+    return this.loadIdentity();
   },
+
+  onWechatLogin() { return this.loadIdentity(); },
+
+  onEmailLogin() { wx.navigateTo({ url: '/pages/mine/email-link/index?mode=login' }); },
 
   async loadIdentity() {
     if (authPolicy.INTERNAL_TEST_MODE) wx.removeStorageSync('userSessionDisabled');

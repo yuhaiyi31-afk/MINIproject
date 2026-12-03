@@ -7,15 +7,18 @@ const PROFILE_SYNC_KEY = 'userProfileSyncedAtV2';
 const PROFILE_SYNC_INTERVAL = 3 * 60 * 60 * 1000;
 
 App({
+  sessionVersion: 0,
   onLaunch() {
     // 初始化语言
     const lang = i18n.getLang();
     if (wx.cloud) {
       wx.cloud.init({ env: CLOUD_ENV_ID, traceUser: true });
       this.globalData.cloudReady = true;
-      setTimeout(() => this.syncUserProfile(), 2000);
+      const version = this.sessionVersion;
+      setTimeout(() => {
+        if (this.isCurrentSession(version)) this.syncUserProfile();
+      }, 2000);
     }
-    this.clearLegacyMarketData();
   },
   onShow() {
     setTimeout(() => this.enforceIdentityGate(), 80);
@@ -30,6 +33,22 @@ App({
   },
   i18n: i18n,
 
+  isCurrentSession(version) {
+    return version === this.sessionVersion && !wx.getStorageSync('userSessionDisabled');
+  },
+
+  endSession() {
+    this.sessionVersion++;
+    this._profileSyncPromise = null;
+    this._maintenanceVersion = null;
+    this._profileSyncedAt = 0;
+    this.globalData.userInfo = null;
+    wx.setStorageSync('userSessionDisabled', true);
+    wx.removeStorageSync('userInfo');
+    wx.removeStorageSync(PROFILE_SYNC_KEY);
+    wx.removeStorageSync('mineStatsCacheV1');
+  },
+
   enforceIdentityGate() {
     const localUser = wx.getStorageSync('userInfo') || null;
     const sessionDisabled = !!wx.getStorageSync('userSessionDisabled');
@@ -37,7 +56,8 @@ App({
     const pages = getCurrentPages();
     const current = pages && pages.length ? pages[pages.length - 1] : null;
     const route = current && current.route || '';
-    if (!route || route === 'pages/auth/index') return false;
+    if (!route || route === 'pages/auth/index' ||
+        (route === 'pages/mine/email-link/index' && current.options?.mode === 'login')) return false;
     const options = current.options || {};
     const query = Object.keys(options).map(key => (
       `${encodeURIComponent(key)}=${encodeURIComponent(options[key])}`
@@ -48,8 +68,12 @@ App({
   },
 
   async syncUserProfile() {
-    if (wx.getStorageSync('userSessionDisabled')) return null;
+    const version = this.sessionVersion;
+    if (!this.isCurrentSession(version)) return null;
     const cachedUser = wx.getStorageSync('userInfo') || null;
+    // A fresh or signed-out installation must choose a login method before
+    // background profile sync can restore a native session on its own.
+    if (!cachedUser) return null;
     const lastSyncedAt = Number(this._profileSyncedAt || wx.getStorageSync(PROFILE_SYNC_KEY)) || 0;
     if (userCloud.isSignedIn(cachedUser) && userCloud.hasAcceptedPolicies(cachedUser) && lastSyncedAt && Date.now() - lastSyncedAt < PROFILE_SYNC_INTERVAL) {
       this.globalData.userInfo = cachedUser;
@@ -60,16 +84,18 @@ App({
       this._profileSyncPromise = (async () => {
         try {
           let profile = await userCloud.getProfile();
+          if (!this.isCurrentSession(version)) return null;
           const localUser = wx.getStorageSync('userInfo') || {};
           if (profile && profile.identityConfirmed && userCloud.isTemporaryPath(profile.avatarUrl) && localUser.nickName && localUser.avatarUrl) {
             profile = await userCloud.saveProfile({
               nickName: profile.nickName || localUser.nickName,
               avatarUrl: localUser.avatarUrl
-            });
+            }, version);
           }
           if (!profile && localUser.identityConfirmed && localUser.phoneBound && localUser.nickName && localUser.avatarUrl) {
-            profile = await userCloud.saveProfile(localUser);
+            profile = await userCloud.saveProfile(localUser, version);
           }
+          if (!this.isCurrentSession(version)) return null;
           if (profile) {
             this.acceptCloudProfile(profile);
           }
@@ -79,11 +105,9 @@ App({
         }
       })();
     }
-    try {
-      return await this._profileSyncPromise;
-    } finally {
-      this._profileSyncPromise = null;
-    }
+    const pending = this._profileSyncPromise;
+    try { return await pending; }
+    finally { if (this._profileSyncPromise === pending) this._profileSyncPromise = null; }
   },
 
   acceptCloudProfile(profile, force) {
@@ -104,32 +128,27 @@ App({
   },
 
   scheduleMaintenance() {
-    if (this._maintenanceScheduled) return;
-    const pending = [
-      'legacyPublishedCloudMigrationV1',
-      'legacyFavoriteCloudMigrationV1',
-      'temporaryCloudMediaMigrationV1',
-      'cloudDuplicateCleanupV1'
-    ].some(key => !wx.getStorageSync(key));
-    if (!pending) return;
-    this._maintenanceScheduled = true;
+    const version = this.sessionVersion;
+    if (this._maintenanceVersion === version) return;
+    // Old local listing and favorite caches have no verified owner. Signing in
+    // must not publish them or deduplicate existing listings and their photos.
+    if (wx.getStorageSync('temporaryCloudMediaMigrationV1')) return;
+    this._maintenanceVersion = version;
     setTimeout(async () => {
       try {
-        await this.migrateLegacyPublishedItems();
-        await this.migrateLegacyFavorites();
-        await this.repairTemporaryCloudMedia();
-        await this.cleanupDuplicateCloudItems();
+        if (this.isCurrentSession(version)) await this.repairTemporaryCloudMedia(version);
       } finally {
-        this._maintenanceScheduled = false;
+        if (this._maintenanceVersion === version) this._maintenanceVersion = null;
       }
     }, 4000);
   },
 
-  async repairTemporaryCloudMedia() {
+  async repairTemporaryCloudMedia(version) {
     const migrationKey = 'temporaryCloudMediaMigrationV1';
     if (wx.getStorageSync(migrationKey)) return { done: true };
     try {
       const result = await marketCloud.repairMineTemporaryMedia();
+      if (!this.isCurrentSession(version)) return { done: false };
       if (!result.failed) wx.setStorageSync(migrationKey, true);
       if (result.repaired) {
         this.globalData.marketNeedsRefresh = true;
@@ -139,73 +158,8 @@ App({
     } catch (error) { return { done: false }; }
   },
 
-  async migrateLegacyPublishedItems() {
-    const migrationKey = 'legacyPublishedCloudMigrationV1';
-    if (wx.getStorageSync(migrationKey)) return { done: true };
-    let items = wx.getStorageSync('publishedItems') || [];
-    if (!Array.isArray(items) || !items.length) {
-      wx.setStorageSync(migrationKey, true);
-      return { done: true };
-    }
-    for (const item of items.slice()) {
-      try {
-        await marketCloud.saveItem(item);
-        items = items.filter(entry => String(entry.id) !== String(item.id));
-        wx.setStorageSync('publishedItems', items);
-        this.globalData.marketNeedsRefresh = true;
-        this.globalData.serviceNeedsRefresh = true;
-      } catch (error) { /* 保留本机副本，下次启动继续迁移 */ }
-    }
-    if (!items.length) wx.setStorageSync(migrationKey, true);
-    return { done: !items.length };
-  },
-
-  async migrateLegacyFavorites() {
-    const migrationKey = 'legacyFavoriteCloudMigrationV1';
-    if (wx.getStorageSync(migrationKey)) return { done: true };
-    let items = wx.getStorageSync('favorites') || [];
-    if (!Array.isArray(items) || !items.length) {
-      wx.setStorageSync(migrationKey, true);
-      return { done: true };
-    }
-    for (const item of items.slice()) {
-      const id = item && (item._id || item.id);
-      if (!id) continue;
-      try {
-        await marketCloud.toggleFavorite(String(id), true);
-        items = items.filter(entry => String(entry && (entry._id || entry.id)) !== String(id));
-        wx.setStorageSync('favorites', items);
-      } catch (error) { /* 保留本机收藏，下次启动继续迁移 */ }
-    }
-    if (!items.length) wx.setStorageSync(migrationKey, true);
-    return { done: !items.length };
-  },
-
-  async cleanupDuplicateCloudItems() {
-    const migrationKey = 'cloudDuplicateCleanupV1';
-    if (wx.getStorageSync(migrationKey)) return { done: true };
-    try {
-      const removed = await marketCloud.dedupeMine();
-      wx.setStorageSync(migrationKey, true);
-      if (removed) {
-        this.globalData.marketNeedsRefresh = true;
-        this.globalData.serviceNeedsRefresh = true;
-      }
-      return { done: true };
-    } catch (error) { return { done: false }; }
-  },
-
   // 全局轻触感反馈（供各处调用）
   tapVibrate() {
     try { wx.vibrateShort({ type: 'light' }); } catch (e) { /* 忽略不支持的情况 */ }
-  },
-
-  clearLegacyMarketData() {
-    const migrationKey = 'marketCloudOnlyMigrationV2';
-    if (wx.getStorageSync(migrationKey)) return;
-    wx.removeStorageSync('marketItems');
-    wx.removeStorageSync('chatConversations');
-    wx.removeStorageSync('messageNotifications');
-    wx.setStorageSync(migrationKey, true);
   }
-})
+});

@@ -40,11 +40,18 @@ Page({
     this.applyCachedStats();
   },
   onShow() {
+    const version = getApp().sessionVersion;
+    if (this._viewVersion !== undefined && this._viewVersion !== version) {
+      this.setData({ myServicesCount: 0, favoritesCount: 0, unreadMessages: 0, activeItemsCount: 0,
+        soldItemsCount: 0, isAdmin: false, isBanned: false, showLoginModal: false,
+        tempAvatarUrl: '', tempNickName: '', tempPhoneBound: false, tempMaskedPhone: '', phoneBinding: false });
+    }
+    this._viewVersion = version;
     const loggedIn = this.applyLocalUser();
     this.refreshStats();
     if (!loggedIn && !wx.getStorageSync('userSessionDisabled')) {
       getApp().syncUserProfile().then(profile => {
-        if (!profile) return;
+        if (!profile || !getApp().isCurrentSession(version)) return;
         this.applyLocalUser();
         this.refreshStats(true);
       }).catch(() => {});
@@ -79,8 +86,9 @@ Page({
   },
 
   async refreshStats(force) {
+    const app = getApp(), version = app.sessionVersion;
     const userInfo = wx.getStorageSync('userInfo');
-    if (!userCloud.isSignedIn(userInfo)) {
+    if (!app.isCurrentSession(version) || !userCloud.isSignedIn(userInfo)) {
       this.setData({ myServicesCount: 0, favoritesCount: 0, unreadMessages: 0, activeItemsCount: 0, soldItemsCount: 0, isAdmin: false, isBanned: false });
       return;
     }
@@ -89,9 +97,11 @@ Page({
       this.setData(cached.value);
       return;
     }
-    if (this._statsPromise) return this._statsPromise;
+    if (this._statsPromise && this._statsVersion === version) return this._statsPromise;
+    this._statsVersion = version;
     this._statsPromise = userCloud.getDashboard()
       .then(dashboard => {
+        if (!app.isCurrentSession(version)) return;
         if (dashboard.profile) {
           getApp().acceptCloudProfile(dashboard.profile);
           this.applyLocalUser();
@@ -109,7 +119,7 @@ Page({
         this.setData(value);
       })
       .catch(() => {})
-      .finally(() => { this._statsPromise = null; });
+      .finally(() => { if (this._statsVersion === version) this._statsPromise = null; });
     return this._statsPromise;
   },
 
@@ -136,6 +146,7 @@ Page({
 
   async onGetPhoneNumber(e) {
     if (this.data.phoneBinding) return;
+    const app = getApp(), version = app.sessionVersion;
     const code = e && e.detail && e.detail.code;
     if (!code) {
       wx.showToast({ title: '登录必须授权绑定手机号', icon: 'none' });
@@ -145,6 +156,7 @@ Page({
     wx.showLoading({ title: '验证手机号…', mask: true });
     try {
       const profile = await userCloud.bindPhone(code);
+      if (!app.isCurrentSession(version)) return;
       if (!profile || !profile.phoneBound) throw new Error('手机号绑定失败，请重试');
       getApp().acceptCloudProfile(profile);
       this.setData({
@@ -155,14 +167,17 @@ Page({
       });
       wx.showToast({ title: '手机号绑定成功', icon: 'success' });
     } catch (error) {
-      wx.showModal({ title: '绑定失败', content: userCloud.getErrorMessage(error), showCancel: false });
+      if (app.isCurrentSession(version)) wx.showModal({ title: '绑定失败', content: userCloud.getErrorMessage(error), showCancel: false });
     } finally {
-      wx.hideLoading();
-      this.setData({ phoneBinding: false });
+      if (app.isCurrentSession(version)) {
+        wx.hideLoading();
+        this.setData({ phoneBinding: false });
+      }
     }
   },
 
   async onConfirmLogin() {
+    const app = getApp(), version = app.sessionVersion;
     const { tempAvatarUrl, tempNickName, tempPhoneBound } = this.data;
     const wasLoggedIn = this.data.isLoggedIn;
     const nickName = (tempNickName || '').trim();
@@ -171,7 +186,8 @@ Page({
     if (!nickName) { wx.showToast({ title: '请输入昵称', icon: 'none' }); return; }
     wx.showLoading({ title: '同步用户资料…', mask: true });
     try {
-      const userInfo = await userCloud.saveProfile({ avatarUrl: tempAvatarUrl, nickName });
+      const userInfo = await userCloud.saveProfile({ avatarUrl: tempAvatarUrl, nickName }, version);
+      if (!app.isCurrentSession(version)) return;
       const storedUser = getApp().acceptCloudProfile(userInfo);
       wx.removeStorageSync('userSessionDisabled');
       this.setData({
@@ -184,9 +200,9 @@ Page({
       wx.showToast({ title: wasLoggedIn ? '资料已同步' : '登录成功', icon: 'success' });
       this.refreshStats(true);
     } catch (error) {
-      wx.showModal({ title: '登录失败', content: userCloud.getErrorMessage(error), showCancel: false });
+      if (app.isCurrentSession(version)) wx.showModal({ title: '登录失败', content: userCloud.getErrorMessage(error), showCancel: false });
     } finally {
-      wx.hideLoading();
+      if (app.isCurrentSession(version)) wx.hideLoading();
     }
   },
 
