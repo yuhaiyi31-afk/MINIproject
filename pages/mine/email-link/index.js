@@ -1,7 +1,7 @@
 const userCloud = require('../../../utils/user-cloud');
 const { authorize, callAccount } = require('../../../utils/native-wechat-account');
 const environmentId = 'cloud1-d9glh048lb56b8a00';
-const initial = () => ({ userId: '', email: '', code: '', attempt: '', emailLinked: false, maskedEmail: '',
+const initial = () => ({ userId: '', email: '', code: '', attempt: '', emailLinked: false, emailPending: false, maskedEmail: '',
   busy: false, notice: '', error: '', captchaToken: '', captchaImage: '', captchaAnswer: '' });
 
 Page({
@@ -56,7 +56,7 @@ Page({
       const suspended = this._suspended;
       this._suspended = null;
       const restore = suspended?.userId === account.userId && (this.data.loginMode || !account.emailLinked);
-      return { userId: account.userId, emailLinked: account.emailLinked === true, maskedEmail: account.maskedEmail,
+      return { userId: account.userId, emailLinked: account.emailLinked === true, emailPending: account.emailPending === true, maskedEmail: account.maskedEmail,
         email: restore ? suspended.email : '', attempt: restore ? suspended.attempt : '' };
     });
   },
@@ -79,7 +79,7 @@ Page({
           if (!captchaToken) throw new Error('图形验证未通过');
         }
         const result = await this.request(this.data.loginMode ? 'emailLoginBegin' : 'begin', { email, captchaToken });
-        if (!this.data.loginMode && result.emailLinked) return { emailLinked: true, maskedEmail: result.maskedEmail };
+        if (!this.data.loginMode && result.emailLinked) return { emailLinked: true, emailPending: false, maskedEmail: result.maskedEmail };
         if (!result.attempt) throw new Error('未收到验证码请求编号');
         return { attempt: result.attempt, captchaToken: '', captchaImage: '', captchaAnswer: '', notice: '验证码已发送，请查收邮件' };
       } catch (e) {
@@ -124,15 +124,17 @@ Page({
         return;
       }
       const result = await this.request('finish', { email: email.trim(), code, attempt });
+      if (result.emailPending === true) return { emailPending: true, maskedEmail: result.maskedEmail, code: '', attempt: '',
+        notice: '邮箱已写入原账号。请发送登录验证码，确认这个邮箱能登回同一个账号。' };
       if (result.emailLinked !== true) throw new Error('云端尚未确认邮箱，请刷新绑定状态');
-      return { emailLinked: true, maskedEmail: result.maskedEmail, email: '', code: '', attempt: '',
+      return { emailLinked: true, emailPending: false, maskedEmail: result.maskedEmail, email: '', code: '', attempt: '',
         notice: '绑定成功。现在可以在 iPhone 和 Android 用这个邮箱登录。' };
     });
   },
   refresh() {
     return this.run(async () => {
       const r = await this.request('status');
-      return { emailLinked: r.emailLinked === true, maskedEmail: r.maskedEmail };
+      return { emailLinked: r.emailLinked === true, emailPending: r.emailPending === true, maskedEmail: r.maskedEmail };
     });
   }
 });

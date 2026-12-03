@@ -32,7 +32,7 @@ function fixture() {
       edits.push(uid);
     }
   };
-  const store = { hasOriginal: async id => id === 'old-openid', async change(keys, fn) {
+  const store = { read: async key => db.get(key), hasOriginal: async id => id === 'old-openid', async change(keys, fn) {
     const pending = new Map(), result = fn(keys.map(k => db.get(k)), (k, value) => pending.set(k, value));
     for (const [k, value] of pending) value ? db.set(k, value) : db.delete(k);
     return result;
@@ -229,11 +229,54 @@ test('original native email sign-in rechecks a distinct OTP login grant and neve
 test('authoritative matching email provider can confirm a missing verification flag but cannot override false', async () => {
   const f = fixture(), p = f.profiles.first;
   p.email = 'owner@example.invalid';
-  assert.equal((await f.invoke('status', 'first')).emailLinked, false);
+  const pending = await f.invoke('status', 'first');
+  assert.equal(pending.emailLinked, false);
+  assert.equal(pending.emailPending, true);
   p.providers.push({ id: 'email', provider_user_id: 'OWNER@example.invalid' });
   assert.equal((await f.invoke('status', 'first')).emailLinked, true);
   p.email_verified = false;
   assert.equal((await f.invoke('status', 'first')).emailLinked, false);
+});
+
+test('a saved email without a verification flag is confirmed only by a real login to the same legacy subject', async () => {
+  const f = fixture(), email = 'owner@example.invalid';
+  f.auth.setVerifiedContact = async (token, uid, address) => {
+    assert.deepEqual([token, uid, address], ['first', 'original', email]);
+    f.profiles.first.email = address; // Mirrors the live Auth response with no verification flag.
+  };
+  const invokeNative = (action, extras = {}) => f.handle({ action, nativeAccessToken: 'first', email, ...extras }, native);
+  const first = await invokeNative('begin');
+  const saved = await invokeNative('finish', { attempt: first.attempt, code: '123456' });
+  assert.equal(saved.emailLinked, false);
+  assert.equal(saved.emailPending, true);
+  assert.equal(f.db.size, 1, 'only the binding reservation exists before any successful login');
+  f.auth.sendLogin = async (uid, address) => f.auth.send('first', uid, address);
+  f.auth.signIn = async () => ({ sub: 'other', access_token: 'second' });
+  const wrong = await invokeNative('begin');
+  await rejects(invokeNative('finish', { attempt: wrong.attempt, code: '123456' }), 'IDENTITY_MISMATCH');
+  assert.equal((await invokeNative('status')).emailLinked, false);
+  f.auth.signIn = async () => ({ sub: 'original', access_token: 'first' });
+  const right = await invokeNative('begin');
+  const proved = await invokeNative('finish', { attempt: right.attempt, code: '123456' });
+  assert.equal(proved.emailLinked, true);
+  assert.equal((await invokeNative('status')).emailLinked, true);
+  assert.equal((await f.invoke('status', 'first')).emailLinked, true);
+  const receipt = [...f.db.values()].find(row => row.kind === 'email-login-receipt');
+  assert.ok(receipt && !JSON.stringify(receipt).includes(email));
+  f.profiles.first.email = 'changed@example.invalid';
+  assert.equal((await invokeNative('status')).emailLinked, false);
+  f.profiles.first.email = email;
+  f.profiles.first.email_verified = false;
+  assert.equal((await invokeNative('status')).emailLinked, false);
+});
+
+test('the saved contact cannot be called bound if the Auth sign-in route does not recognize it', async () => {
+  const f = fixture(), email = 'owner@example.invalid';
+  f.profiles.first.email = email;
+  f.auth.sendLogin = async () => ({ verification_id: 'unused', is_user: false });
+  await rejects(f.handle({ action: 'begin', nativeAccessToken: 'first', email }, native), 'BINDING_UNCONFIRMED');
+  assert.equal((await f.invoke('status', 'first')).emailLinked, false);
+  assert.equal(f.db.size, 0);
 });
 test('the original account restriction blocks bootstrap and further account operations', async () => {
   const f = fixture();

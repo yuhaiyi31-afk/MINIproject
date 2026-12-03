@@ -17,10 +17,10 @@ function verifiedEmail(profile) {
     p.id === 'email' && typeof p.provider_user_id === 'string' &&
     p.provider_user_id.toLowerCase() === profile.email.toLowerCase());
 }
-function status(profile, emailDeliveryEnabled) {
+function status(profile, emailDeliveryEnabled, loginProved = false) {
   const email = profile.email || '';
   const at = email.indexOf('@');
-  return { userId: profile.sub, emailAvailable: true, emailDeliveryEnabled, emailLinked: verifiedEmail(profile),
+  return { userId: profile.sub, emailAvailable: true, emailDeliveryEnabled, emailLinked: verifiedEmail(profile) || loginProved,
     maskedEmail: at > 0 ? email.slice(0, 1) + '***' + email.slice(at) : '' };
 }
 function sameEmail(profile, email) {
@@ -59,7 +59,21 @@ function createLink({ auth, store, emailDeliveryEnabled = false, publishableKey 
       fail('IDENTITY_MISMATCH', '微信身份和原账号不一致，请重新进入');
     }
     const hasOriginal = native ? nativeOriginal : legacy && await store.hasOriginal(legacy.provider_user_id);
-    if (input.action === 'status' || input.action === 'verifyWechat') return status(profile, emailDeliveryEnabled);
+    const receiptKey = 'r-' + digest(uid);
+    const legacyKey = hasOriginal ? digest(originalAppId + ':' + legacy.provider_user_id) : '';
+    const loadStatus = async p => {
+      const out = status(p, emailDeliveryEnabled);
+      // Some CloudBase environments return the saved email but no verification
+      // flag or email provider on user/me. A saved string alone isn't proof.
+      if (!out.emailLinked && p.email && p.email_verified == null && legacyKey) {
+        const receipt = await store.read(receiptKey);
+        if (receipt?.kind === 'email-login-receipt' && receipt.legacyKey === legacyKey &&
+            receipt.emailKey === digest(p.email.toLowerCase())) return status(p, emailDeliveryEnabled, true);
+        out.emailPending = true;
+      }
+      return out;
+    };
+    if (input.action === 'status' || input.action === 'verifyWechat') return loadStatus(profile);
     const emailLogin = input.action === 'emailLoginBegin' || input.action === 'emailLoginFinish';
     const userKey = (emailLogin ? 'l-' : 'u-') + digest(uid);
     if (input.action === 'captcha') return { ...await auth.captcha(uid), userId: uid };
@@ -68,11 +82,16 @@ function createLink({ auth, store, emailDeliveryEnabled = false, publishableKey 
     const startsChallenge = input.action === 'begin' || input.action === 'emailLoginBegin';
     if (startsChallenge && !emailDeliveryEnabled) fail('EMAIL_DELIVERY_DISABLED', '邮箱验证码发送暂未开放');
     const email = emailOf(input.email);
+    const current = await loadStatus(profile);
     if (emailLogin) {
-      if (!hasOriginal || !verifiedEmail(profile) || profile.email.toLowerCase() !== email) {
+      if (!hasOriginal || !current.emailLinked || profile.email.toLowerCase() !== email) {
         fail('IDENTITY_MISMATCH', '请使用当前微信账号已验证的邮箱');
       }
-    } else if (sameEmail(profile, email)) return status(profile, emailDeliveryEnabled);
+    } else {
+      sameEmail(profile, email); // Preserve the no-overwrite check for another address.
+      if (current.emailLinked) return current;
+    }
+    const confirmLogin = !emailLogin && native && current.emailPending === true;
     const emailKey = 'e-' + digest(email);
     if (startsChallenge) {
       const attempt = random();
@@ -82,12 +101,14 @@ function createLink({ auth, store, emailDeliveryEnabled = false, publishableKey 
         put(userKey, { attempt, emailKey, phase: 'sending', leaseUntil: clock() + lease, expires: clock() + ttl });
       });
       try {
-        const sent = emailLogin ? await auth.sendLogin(uid, email, input.captchaToken)
+        const sent = emailLogin || confirmLogin ? await auth.sendLogin(uid, email, input.captchaToken)
           : await auth.send(bearer, uid, email, input.captchaToken);
         if (!sent.verification_id) fail('AUTH_UNAVAILABLE', '邮箱服务未返回验证码请求编号');
+        if (confirmLogin && sent.is_user !== true) fail('BINDING_UNCONFIRMED', '云端还未将此邮箱识别为登录账号，请稍后刷新');
         await store.change([userKey], ([row], put) => {
           if (row?.attempt !== attempt) expired();
-          put(userKey, { attempt, emailKey, verificationId: sent.verification_id, occupied: sent.is_user === true && !profile.email, phase: 'ready', tries: 0, expires: clock() + ttl });
+          put(userKey, { attempt, emailKey, verificationId: sent.verification_id, confirmLogin,
+            occupied: sent.is_user === true && !profile.email, phase: 'ready', tries: 0, expires: clock() + ttl });
         });
         return { userId: uid, attempt };
       } catch (error) {
@@ -102,23 +123,34 @@ function createLink({ auth, store, emailDeliveryEnabled = false, publishableKey 
       if (row.leaseUntil > clock()) inFlight();
       if (row.phase !== 'ready') expired();
       put(userKey, { ...row, requestId, phase: 'checking', leaseUntil: clock() + lease, tries: row.tries + 1 });
-      return { verificationId: row.verificationId, occupied: row.occupied };
+      return { verificationId: row.verificationId, occupied: row.occupied, confirmLogin: row.confirmLogin === true };
     });
     let proved = false;
     try {
       const receipt = await auth.verify(uid, challenge.verificationId, input.code);
       if (!receipt.verification_token) fail('INVALID_CODE', '邮箱验证码未通过验证');
       proved = true;
-      if (emailLogin) {
+      if (emailLogin || challenge.confirmLogin) {
+        if (challenge.confirmLogin && !confirmLogin) fail('IDENTITY_MISMATCH', '邮箱或原微信账号状态已变化，请重新核对');
         // This grant only signs an existing address in. Never register an email
         // here or return credentials for a different original WeChat user.
         const signed = await auth.signIn(uid, receipt.verification_token);
         if (!signed.access_token || signed.sub !== uid) fail('IDENTITY_MISMATCH', '邮箱登录的账号与原微信账号不一致');
         const owner = await auth.me(signed.access_token, uid);
-        if (owner.sub !== uid || !verifiedEmail(owner) || owner.email.toLowerCase() !== email ||
+        if (owner.sub !== uid || !owner.email || owner.email.toLowerCase() !== email ||
             !owner.providers?.some(p => p.id === originalAppId && p.provider_user_id === legacy.provider_user_id)) {
           fail('IDENTITY_MISMATCH', '邮箱与原微信账号未能核对');
         }
+        if (owner.email_verified === false) fail('BINDING_UNCONFIRMED', '云端尚未确认这个邮箱的登录状态');
+        if (challenge.confirmLogin) {
+          // Keep only an account/provider-bound hash of the confirmed address.
+          // No OTP, credential, email plaintext or business record is stored.
+          if (!verifiedEmail(owner)) await store.change([receiptKey], (_, put) => {
+            put(receiptKey, { kind: 'email-login-receipt', emailKey: digest(email), legacyKey, verifiedAt: clock() });
+          });
+          return status(owner, emailDeliveryEnabled, true);
+        }
+        if (!(await loadStatus(owner)).emailLinked) fail('BINDING_UNCONFIRMED', '云端尚未确认这个邮箱的登录状态');
         return { userId: uid, emailLoginVerified: true };
       }
       if (challenge.occupied) occupied();
@@ -132,8 +164,12 @@ function createLink({ auth, store, emailDeliveryEnabled = false, publishableKey 
       if (before.sub !== uid) fail('IDENTITY_MISMATCH', '登录账号已变更');
       if (!sameEmail(before, email)) await auth.setVerifiedContact(bearer, uid, email);
       const after = await auth.me(bearer, uid);
-      if (after.sub !== uid || !sameEmail(after, email)) fail('BINDING_UNCONFIRMED', '云端尚未确认邮箱，请刷新账号状态');
-      return status(after, emailDeliveryEnabled);
+      if (after.sub !== uid || !after.email || after.email.toLowerCase() !== email) {
+        fail('BINDING_UNCONFIRMED', '云端尚未确认邮箱，请刷新账号状态');
+      }
+      const bound = await loadStatus(after);
+      if (!bound.emailLinked && !bound.emailPending) fail('BINDING_UNCONFIRMED', '云端尚未确认邮箱，请刷新账号状态');
+      return bound;
     } finally {
       await store.change([userKey], ([row], put) => {
         if (row?.requestId === requestId) {

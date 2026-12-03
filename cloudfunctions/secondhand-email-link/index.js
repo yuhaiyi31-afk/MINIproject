@@ -8,6 +8,21 @@ cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 const db = cloud.database();
 const attempts = 'secondhand_email_challenges';
 const agent = new https.Agent({ keepAlive: true });
+const missing = error => /document.*(?:does not exist|not exist|not found)|DOCUMENT_NOT_FOUND|文档不存在/i
+  .test(error.errMsg || error.message || '');
+
+async function readRow(ref) {
+  try {
+    const { data } = await ref.get();
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row) return null;
+    const { _id, ...fields } = row;
+    return fields;
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
+}
 
 function authClient(env, key) {
   if (!/^[a-z0-9-]+$/.test(env || '') || !key) fail('AUTH_UNAVAILABLE', '账号服务尚未配置');
@@ -57,6 +72,7 @@ function authClient(env, key) {
 }
 
 const store = {
+  read: id => readRow(db.collection(attempts).doc(id)),
   async hasOriginal(openId) {
     const result = await db.collection('user_profiles').where({ _id: openId }).limit(1).field({ _id: true, status: true }).get();
     if (result.data[0]?.status === 'banned') fail('ACCOUNT_RESTRICTED', '账号已被限制使用');
@@ -66,21 +82,14 @@ const store = {
     const tx = await db.runTransaction(async transaction => {
       const refs = keys.map(id => transaction.collection(attempts).doc(id));
       const rows = [];
-      for (const ref of refs) {
-        try {
-          const { data } = await ref.get();
-          const row = Array.isArray(data) ? data[0] : data;
-          if (row) { const { _id, ...fields } = row; rows.push(fields); } else rows.push(null);
-        } catch (error) {
-          if (!/document.*(?:does not exist|not exist|not found)|DOCUMENT_NOT_FOUND|文档不存在/i.test(error.errMsg || error.message || '')) throw error;
-          rows.push(null);
-        }
-      }
+      for (const ref of refs) rows.push(await readRow(ref));
       const writes = new Map();
       const result = update(rows, (key, row) => writes.set(key, row));
       for (const [key, row] of writes) {
         const ref = refs[keys.indexOf(key)];
-        if (row) await ref.set({ data: { ...row, purgeAt: new Date(Math.max(row.expires || 0, row.leaseUntil || 0)) } }); else await ref.remove();
+        if (!row) await ref.remove();
+        else if (row.kind === 'email-login-receipt') await ref.set({ data: row });
+        else await ref.set({ data: { ...row, purgeAt: new Date(Math.max(row.expires || 0, row.leaseUntil || 0)) } });
       }
       return { value: result ?? null };
     });

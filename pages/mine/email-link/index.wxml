@@ -5,16 +5,17 @@
     <button wx:if="{{!userId}}" class="primary" bindtap="open" loading="{{busy}}" disabled="{{busy}}">用当前微信核验身份</button>
     <block wx:else>
       <text class="label">账号编号</text><text selectable="true" class="uid">{{userId}}</text>
-      <block wx:if="{{loginMode && !emailLinked}}"><text class="notice">当前微信账号还没有绑定邮箱，请返回选择微信登录后绑定。</text></block>
+      <block wx:if="{{loginMode && !emailLinked}}"><text class="notice">{{emailPending ? '邮箱已保存但尚未确认能登录。请通过微信登录后，在绑定邮箱页面完成确认。' : '当前微信账号还没有绑定邮箱，请返回选择微信登录后绑定。'}}</text></block>
       <block wx:elif="{{!loginMode && emailLinked}}"><text class="label">已验证邮箱</text><text>{{maskedEmail}}</text></block>
       <block wx:else>
+        <text wx:if="{{emailPending}}" class="notice">已保存 {{maskedEmail}}，还需要验证能否用它登录。</text>
         <text class="label">我的邮箱</text>
         <input class="field" value="{{email}}" data-key="email" bindinput="input" disabled="{{busy || !!attempt}}" maxlength="254" placeholder="输入自己能收信的邮箱"/>
         <block wx:if="{{captchaToken && !attempt}}"><image class="captcha" src="{{captchaImage}}" mode="aspectFit" bindtap="reloadCaptcha" aria-label="刷新图形验证码"/><input class="field" value="{{captchaAnswer}}" data-key="captchaAnswer" bindinput="input" maxlength="6" placeholder="图中的字符"/></block>
-        <button wx:if="{{!attempt}}" class="primary" bindtap="send" loading="{{busy}}" disabled="{{busy}}">发送邮箱验证码</button>
+        <button wx:if="{{!attempt}}" class="primary" bindtap="send" loading="{{busy}}" disabled="{{busy}}">{{emailPending ? '发送登录验证码' : '发送邮箱验证码'}}</button>
         <block wx:else>
           <text class="label">邮件验证码</text><input class="field" type="number" maxlength="6" value="{{code}}" data-key="code" bindinput="input" placeholder="6 位数字"/>
-          <button class="primary" loading="{{busy}}" disabled="{{busy || code.length !== 6}}" bindtap="finish">{{loginMode ? '验证并登录原账号' : '验证并绑定'}}</button>
+          <button class="primary" loading="{{busy}}" disabled="{{busy || code.length !== 6}}" bindtap="finish">{{loginMode ? '验证并登录原账号' : emailPending ? '确认邮箱登录' : '验证并绑定'}}</button>
           <button class="secondary-btn" bindtap="changeEmail" disabled="{{busy}}">更换邮箱或重新发送</button>
         </block>
       </block>
