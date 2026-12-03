@@ -32,33 +32,34 @@ const expired = () => fail('CHALLENGE_EXPIRED', '验证码已失效，请重新�
 const occupied = () => fail('ACCOUNT_CONFLICT', '这个邮箱已关联其他账号，无法绑定');
 const inFlight = () => fail('BINDING_BUSY', '上一条绑定请求正在处理，请稍后刷新');
 
-function createLink({ auth, store, emailDeliveryEnabled = false, originalAppId = 'wx8ddcae156fbdc583', clock = Date.now, random = () => randomBytes(18).toString('hex') }) {
+function createLink({ auth, store, emailDeliveryEnabled = false, publishableKey = '', environmentId = '',
+  originalAppId = 'wx8ddcae156fbdc583', clock = Date.now, random = () => randomBytes(18).toString('hex') }) {
   return async function handle(input, caller) {
-    if (input.action === 'openWechat') {
-      // OPENID and APPID come exclusively from the native cloud invocation context.
-      if (!caller.openId || caller.appId !== originalAppId || !input.code) fail('AUTH_REQUIRED', '请在原微信小程序中重新授权');
-      if (!await store.hasOriginal(caller.openId)) fail('ORIGINAL_ACCOUNT_REQUIRED', '未找到原微信账号。请用已绑定邮箱或原用户名登录');
-      const session = await auth.wechat(caller.appId, input.code, caller.openId);
-      const profile = await auth.me(session.access_token, caller.openId);
-      if (!session.sub || profile.sub !== session.sub || !Array.isArray(profile.providers) ||
-          !profile.providers.some(p => p.id === caller.appId && p.provider_user_id === caller.openId)) {
-        fail('IDENTITY_MISMATCH', '微信身份和原账号不一致，请重新进入');
-      }
-      if (input.fullSession === true) {
-        if (!session.refresh_token) fail('AUTH_REQUIRED', '云端未返回完整会话');
-        return { ...status(profile, emailDeliveryEnabled), session: { sub: profile.sub, access_token: session.access_token,
-          refresh_token: session.refresh_token, expires_in: session.expires_in } };
-      }
-      return { ...status(profile, emailDeliveryEnabled), accessToken: session.access_token };
+    const native = Boolean(caller.openId || caller.appId);
+    if (native || ['prepareWechat', 'verifyWechat'].includes(input.action) || input.nativeAccessToken != null) {
+      // The request body can never provide the mini-program identity.
+      if (!caller.openId || caller.appId !== originalAppId) fail('AUTH_REQUIRED', '请在原微信小程序中重新核验');
     }
-    const bearer = caller.accessToken;
-    if (!bearer) fail('AUTH_REQUIRED', '登录已过期，请重新登录');
-    const profile = await auth.me(bearer);
+    if (input.action === 'prepareWechat') {
+      if (!await store.hasOriginal(caller.openId)) fail('ORIGINAL_ACCOUNT_REQUIRED', '未找到原微信账号。请用已绑定邮箱或原用户名登录');
+      if (!publishableKey || !environmentId) fail('AUTH_UNAVAILABLE', '账号服务尚未配置');
+      return { publishableKey, environmentId };
+    }
+    if (input.action === 'openWechat') fail('AUTH_REQUIRED', '请更新到新版小程序后重新核验微信身份');
+    const bearer = native ? input.nativeAccessToken : caller.accessToken;
+    if (typeof bearer !== 'string' || !bearer || bearer.length > 8192) fail('AUTH_REQUIRED', '登录已过期，请重新登录');
+    // Every native request rechecks both signed CloudBase identity and the original
+    // WeChat invocation. A bearer belonging to a different WeChat user cannot bind.
+    const [profile, nativeOriginal] = await Promise.all([auth.me(bearer), native ? store.hasOriginal(caller.openId) : false]);
     const uid = profile.sub;
     if (!uid || typeof uid !== 'string') fail('AUTH_REQUIRED', '无法核对账号编号');
-    const legacy = Array.isArray(profile.providers) && profile.providers.find(p => p.id === originalAppId && p.provider_user_id);
-    const hasOriginal = legacy && await store.hasOriginal(legacy.provider_user_id);
-    if (input.action === 'status') return status(profile, emailDeliveryEnabled);
+    const legacy = Array.isArray(profile.providers) && profile.providers.find(p =>
+      p.id === originalAppId && typeof p.provider_user_id === 'string' && p.provider_user_id);
+    if (native && (!nativeOriginal || legacy?.provider_user_id !== caller.openId)) {
+      fail('IDENTITY_MISMATCH', '微信身份和原账号不一致，请重新进入');
+    }
+    const hasOriginal = native ? nativeOriginal : legacy && await store.hasOriginal(legacy.provider_user_id);
+    if (input.action === 'status' || input.action === 'verifyWechat') return status(profile, emailDeliveryEnabled);
     const emailLogin = input.action === 'emailLoginBegin' || input.action === 'emailLoginFinish';
     const userKey = (emailLogin ? 'l-' : 'u-') + digest(uid);
     if (input.action === 'captcha') return { ...await auth.captcha(uid), userId: uid };

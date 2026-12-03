@@ -1,12 +1,6 @@
 const userCloud = require('../../../utils/user-cloud');
-const functionName = 'secondhand-email-link';
-const endpoint = 'https://cloud1-d9glh048lb56b8a00.api.tcloudbasegateway.com/v1/functions/' + functionName;
-function unpack(raw) {
-  let value = raw?.Response?.Result ?? raw?.result ?? raw;
-  if (typeof value === 'string') value = JSON.parse(value);
-  if (value?.ok !== true) throw Object.assign(new Error(value?.error?.message || '邮箱绑定服务暂不可用'), { code: value?.error?.code });
-  return value.data;
-}
+const { authorize, callAccount } = require('../../../utils/native-wechat-account');
+const environmentId = 'cloud1-d9glh048lb56b8a00';
 const initial = () => ({ userId: '', email: '', code: '', attempt: '', emailLinked: false, maskedEmail: '',
   busy: false, notice: '', error: '', captchaToken: '', captchaImage: '', captchaAnswer: '' });
 
@@ -55,13 +49,10 @@ Page({
       if (!this.data.loginMode && (wx.getStorageSync('userSessionDisabled') || !userCloud.isSignedIn(wx.getStorageSync('userInfo')))) {
         throw new Error('请用原微信账号重新登录');
       }
-      const { code } = await wx.login();
-      if (epoch !== this._epoch) return;
-      const { result } = await wx.cloud.callFunction({ name: functionName, data: { action: 'openWechat', code } });
-      const account = unpack(result);
-      if (epoch !== this._epoch) return;
-      if (!account.userId || !account.accessToken) throw new Error('云端未能核对当前微信身份');
-      this._access = account.accessToken;
+      const verified = await authorize(environmentId, () => epoch === this._epoch);
+      if (!verified || epoch !== this._epoch) return;
+      const { account, session } = verified;
+      this._access = session.access_token;
       const suspended = this._suspended;
       this._suspended = null;
       const restore = suspended?.userId === account.userId && (this.data.loginMode || !account.emailLinked);
@@ -72,10 +63,7 @@ Page({
   async request(action, payload = {}) {
     const token = this._access, uid = this.data.userId;
     if (!uid || !token) throw new Error('请先核验微信身份');
-    const raw = await new Promise((resolve, reject) => wx.request({ url: endpoint, method: 'POST',
-      header: { Authorization: 'Bearer ' + token }, data: { ...payload, action },
-      success: r => resolve(r.data), fail: () => reject(new Error('无法连接账号服务，请检查网络')) }));
-    const account = unpack(raw);
+    const account = await callAccount(environmentId, action, payload, token);
     if (this._access !== token || account.userId !== uid) throw new Error('登录账号已变更，请重新核验');
     return account;
   },

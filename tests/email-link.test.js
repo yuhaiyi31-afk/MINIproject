@@ -12,7 +12,6 @@ function fixture() {
   let ticks = 100, counter = 0, confirmed = true, issueFlag = true;
   const historical = Object.freeze({ item: 'old-openid', chat: 'old-openid' });
   const auth = {
-    wechat: async () => ({ access_token: 'first', refresh_token: 'refresh', expires_in: 3600, sub: owner.sub }),
     me: async token => { if (!profiles[token]) throw Error('invalid token'); return { ...profiles[token] }; },
     send: async (token, uid, email) => {
       assert.equal(profiles[token].sub, uid);
@@ -38,7 +37,8 @@ function fixture() {
     for (const [k, value] of pending) value ? db.set(k, value) : db.delete(k);
     return result;
   } };
-  const handle = createLink({ auth, store, emailDeliveryEnabled: true, originalAppId: 'wx-mini', clock: () => ticks });
+  const handle = createLink({ auth, store, emailDeliveryEnabled: true, originalAppId: 'wx-mini', clock: () => ticks,
+    environmentId: 'fixture', publishableKey: 'public-key-fixture' });
   const invoke = (action, token, value = {}) => handle({ ...value, action }, { accessToken: token });
   const begin = (token, email) => invoke('begin', token, { email });
   const finish = (token, email, attempt, code = '123456') => invoke('finish', token, { email, attempt, code });
@@ -46,6 +46,8 @@ function fixture() {
     verifyEmail: flag => { confirmed = flag; }, issueFlag: flag => { issueFlag = flag; } };
 }
 const rejects = (promise, code) => assert.rejects(promise, e => e.code === code);
+const native = { openId: 'old-openid', appId: 'wx-mini' };
+const nativeProof = { action: 'verifyWechat', nativeAccessToken: 'first' };
 test('default configuration pauses both send paths without reserving a challenge or hiding existing links', async () => {
   const f = fixture(), email = 'owner@example.invalid';
   Object.assign(f.profiles.first, { email, email_verified: true });
@@ -59,8 +61,8 @@ test('default configuration pauses both send paths without reserving a challenge
   const status = await handle({ action: 'status' }, caller);
   assert.deepEqual(status, { userId: 'original', emailAvailable: true, emailDeliveryEnabled: false,
     emailLinked: true, maskedEmail: 'o***@example.invalid' });
-  const boot = await handle({ action: 'openWechat', code: 'native-code' }, { openId: 'old-openid', appId: 'wx-mini' });
-  assert.equal(boot.accessToken, 'first');
+  const boot = await handle(nativeProof, native);
+  assert.ok(!('accessToken' in boot) && !('session' in boot));
   assert.equal(boot.emailDeliveryEnabled, false);
   assert.equal(boot.emailLinked, true);
 });
@@ -81,10 +83,10 @@ test('pausing new sends still allows both previously issued challenges to finish
 
 test('the original native account, mailbox and all new sessions keep one subject and old ownership', async () => {
   const f = fixture(), email = 'owner@example.invalid';
-  const boot = await f.handle({ action: 'openWechat', code: 'one-time-code' }, { openId: 'old-openid', appId: 'wx-mini' });
+  const boot = await f.handle(nativeProof, native);
   assert.equal(boot.userId, 'original');
-  const { attempt } = await f.begin('first', ' OWNER@example.invalid ');
-  const bound = await f.finish('first', email, attempt);
+  const { attempt } = await f.handle({ action: 'begin', nativeAccessToken: 'first', email: ' OWNER@example.invalid ' }, native);
+  const bound = await f.handle({ action: 'finish', nativeAccessToken: 'first', email, attempt, code: '123456' }, native);
   assert.deepEqual(bound, { userId: boot.userId, emailAvailable: true, emailDeliveryEnabled: true, emailLinked: true, maskedEmail: 'o***@example.invalid' });
   assert.deepEqual(await f.finish('first', email, attempt), bound);
   assert.deepEqual(f.edits, ['original']);
@@ -93,8 +95,8 @@ test('the original native account, mailbox and all new sessions keep one subject
 });
 test('a verified address owned by a different user is refused; native context must match the provider', async () => {
   const f = fixture();
-  for (const input of [{}, { openId: 'not-owner', appId: 'wx-mini' }, { openId: 'old-openid', appId: 'other-app' }]) {
-    await assert.rejects(f.handle({ action: 'openWechat', code: 'code', openId: 'old-openid' }, input));
+  for (const caller of [{}, { openId: 'not-owner', appId: 'wx-mini' }, { openId: 'old-openid', appId: 'other-app' }]) {
+    await assert.rejects(f.handle({ ...nativeProof, openId: 'old-openid', appId: 'wx-mini' }, caller));
   }
   const target = 'taken@example.invalid', { attempt } = await f.begin('first', target);
   await rejects(f.finish('first', target, attempt, '000000'), 'INVALID_CODE');
@@ -138,22 +140,20 @@ test('the native screen sends the bearer only to this environment and drops it w
   const requests = [];
   const wx = {
     getStorageSync: k => k === 'userInfo' ? { signed: true } : false,
-    login: async () => ({ code: 'one-native-code' }),
-    cloud: { async callFunction({ name, data }) {
-      assert.equal(name, 'secondhand-email-link');
-      assert.equal(data.action, 'openWechat');
-      return { result: { ok: true, data: { userId: 'owner', accessToken: 'private-token', emailLinked: false } } };
-    } },
-    request(req) {
-      requests.push(req);
-      assert.equal(req.header.Authorization, 'Bearer private-token');
-      assert.ok(req.url.endsWith('.api.tcloudbasegateway.com/v1/functions/secondhand-email-link'));
-      assert.equal(req.data.accessToken, undefined);
-      release = () => req.success({ data: { ok: true, data: { userId: 'owner', attempt: 'new-code' } } });
+    request() { assert.fail('Must not call ordinary HTTP'); }
+  };
+  let signedUser = 'owner';
+  const transport = {
+    authorize: async () => ({ account: { userId: signedUser, emailLinked: false }, session: { access_token: 'private-token' } }),
+    callAccount(env, action, data, token) {
+      requests.push({ env, action });
+      assert.equal(env, 'cloud1-d9glh048lb56b8a00');
+      assert.equal(token, 'private-token');
+      return new Promise(resolve => { release = () => resolve({ userId: 'owner', attempt: 'new-code' }); });
     }
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../pages/mine/email-link/index.js'), 'utf8'), {
-    require: () => ({ isSignedIn: user => !!user?.signed }), wx, Page(obj) { page = obj; }
+    require: name => name.endsWith('native-wechat-account') ? transport : { isSignedIn: user => !!user?.signed }, wx, Page(obj) { page = obj; }
   });
   page.setData = value => Object.assign(page.data, value);
   page.onShow();
@@ -162,6 +162,7 @@ test('the native screen sends the bearer only to this environment and drops it w
   assert.ok(!JSON.stringify(page.data).includes('private-token'));
   page.data.email = 'owner@example.invalid';
   const flight = page.send();
+  assert.deepEqual(requests, [{ env: 'cloud1-d9glh048lb56b8a00', action: 'begin' }]);
   page.onHide();
   release();
   await flight;
@@ -175,7 +176,7 @@ test('the native screen sends the bearer only to this environment and drops it w
   await page.onShow();
   assert.equal(page.data.attempt, 'mail-in-progress');
   page.onHide();
-  wx.cloud.callFunction = async () => ({ result: { ok: true, data: { userId: 'different-user', accessToken: 'other-token' } } });
+  signedUser = 'different-user';
   await page.onShow();
   assert.equal(page.data.email, '');
   assert.equal(page.data.attempt, '');
@@ -184,12 +185,27 @@ test('the native screen sends the bearer only to this environment and drops it w
 test('an unrelated account and an email-only newcomer cannot bootstrap another WeChat user', async () => {
   const f = fixture();
   let calls = 0;
-  f.auth.wechat = async () => { calls++; return { access_token: 'second', sub: 'other' }; };
-  const input = { action: 'openWechat', code: 'valid-code', fullSession: true };
+  const me = f.auth.me;
+  f.auth.me = async token => { calls++; return me(token); };
+  const input = { action: 'prepareWechat' };
   await rejects(f.handle(input, { openId: 'new-wechat', appId: 'wx-mini' }), 'ORIGINAL_ACCOUNT_REQUIRED');
+  assert.deepEqual(await f.handle(input, native), { environmentId: 'fixture', publishableKey: 'public-key-fixture' });
   assert.equal(calls, 0);
-  await rejects(f.handle(input, { openId: 'old-openid', appId: 'wx-mini' }), 'IDENTITY_MISMATCH');
+  await rejects(f.handle({ ...nativeProof, nativeAccessToken: 'second' }, native), 'IDENTITY_MISMATCH');
   assert.equal(calls, 1);
+});
+
+test('native challenge endpoints cannot use a body-supplied account or fall back to a gateway credential', async () => {
+  const f = fixture();
+  for (const action of ['status', 'begin', 'finish', 'captcha', 'verifyCaptcha', 'emailLoginBegin', 'emailLoginFinish']) {
+    const request = { action, uid: 'original', email: 'owner@example.invalid' };
+    await rejects(f.handle({ ...request, nativeAccessToken: 'first' }, { accessToken: 'first' }), 'AUTH_REQUIRED');
+    await rejects(f.handle(request, { ...native, accessToken: 'first' }), 'AUTH_REQUIRED');
+    await rejects(f.handle({ ...request, nativeAccessToken: 'second' }, { ...native, accessToken: 'first' }), 'IDENTITY_MISMATCH');
+  }
+  assert.equal(f.db.size, 0);
+  assert.equal(f.edits.length, 0);
+  assert.equal((await f.invoke('status', 'first')).userId, 'original');
 });
 
 test('original native email sign-in rechecks a distinct OTP login grant and never edits the contact', async () => {
@@ -222,7 +238,8 @@ test('authoritative matching email provider can confirm a missing verification f
 test('the original account restriction blocks bootstrap and further account operations', async () => {
   const f = fixture();
   f.store.hasOriginal = async () => { throw Object.assign(new Error('restricted'), { code: 'ACCOUNT_RESTRICTED' }); };
-  await rejects(f.handle({ action: 'openWechat', code: 'code' }, { openId: 'old-openid', appId: 'wx-mini' }), 'ACCOUNT_RESTRICTED');
+  await rejects(f.handle({ action: 'prepareWechat' }, native), 'ACCOUNT_RESTRICTED');
+  await rejects(f.handle(nativeProof, native), 'ACCOUNT_RESTRICTED');
   for (const action of ['begin','finish','emailLoginBegin','status']) await rejects(f.invoke(action, 'first', { email: 'new@example.invalid' }), 'ACCOUNT_RESTRICTED');
   assert.deepEqual(f.edits, []);
 });

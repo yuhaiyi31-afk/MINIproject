@@ -28,14 +28,13 @@ function device() {
     setStorageSync: (key, value) => storage.set(key, value),
     setNavigationBarTitle() {},
     navigateTo: ({ url }) => routes.push(url), switchTab: ({ url }) => routes.push(url), reLaunch: ({ url }) => routes.push(url),
-    login: async () => ({ code: 'one-time-wx-code' }),
+    request() { assert.fail('Native binding must not use ordinary HTTP'); },
     cloud: { async callFunction({ name, data }) {
-      assert.equal(name, 'secondhand-email-link'); assert.equal(data.action, 'openWechat');
-      return { result: { ok: true, data: { userId: fixture.uid, emailLinked: true, accessToken: 'private-' + fixture.uid } } };
-    } },
-    request({ header, data, success }) {
+      assert.equal(name, 'secondhand-email-link');
+      if (data.action === 'prepareWechat') return { result: { ok: true, data: { environmentId: 'cloud1-d9glh048lb56b8a00', publishableKey: 'fixture' } } };
+      if (data.action === 'verifyWechat') return { result: { ok: true, data: { userId: fixture.uid, emailLinked: true } } };
       seen.push(data.action);
-      assert.equal(header.Authorization, 'Bearer private-' + fixture.uid);
+      assert.equal(data.nativeAccessToken, 'private-' + fixture.uid);
       let response = { userId: fixture.uid }, error;
       if (data.action === 'emailLoginBegin') response.attempt = 'otp-' + fixture.uid;
       else if (data.action === 'emailLoginFinish') {
@@ -44,9 +43,27 @@ function device() {
         else { fixture.redeemed = true; response.emailLoginVerified = true; }
       } else throw new Error('Unexpected action ' + data.action);
       if (fixture.otherReceipt) response.userId = 'other-account';
-      success({ data: error ? { ok: false, error: { code: 'INVALID_CODE', message: error } } : { ok: true, data: response } });
+      return { result: error ? { ok: false, error: { code: 'INVALID_CODE', message: error } } : { ok: true, data: response } };
+    } }
+  };
+  const sdk = {
+    platform: { runtime: 'wx_mp', adapter: {} }, useDefaultAdapter() {}, useAdapters() {},
+    init: options => {
+      assert.equal(options.useWxCloud, true);
+      return {
+        cache: { removeStore() {} }, auth: () => ({
+          async signInWithOpenId({ useWxCloud }) {
+            assert.equal(useWxCloud, true);
+            return { data: { session: { sub: fixture.uid, access_token: fixture.sdkAccess || 'private-' + fixture.uid } } };
+          }
+        })
+      };
     }
   };
+  const transport = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../utils/native-wechat-account.js'), 'utf8'), {
+    wx, module: transport, require: () => sdk
+  });
   const userCloud = {
     isSignedIn: u => Boolean(u?.cloudSynced && u?.identityConfirmed && u?.phoneBound && u?.nickName && u?.avatarUrl),
     hasAcceptedPolicies: u => u?.policiesAccepted === true,
@@ -57,7 +74,11 @@ function device() {
     assert.equal(force, true);
     saved.push(p); storage.set('userInfo', { ...p, cloudSynced: true }); return storage.get('userInfo');
   } };
-  const ctx = { wx, getApp: () => app, require: name => name.endsWith('auth-policy') ? { INTERNAL_TEST_MODE: true } : userCloud };
+  const ctx = { wx, getApp: () => app, require: name => {
+    if (name.endsWith('auth-policy')) return { INTERNAL_TEST_MODE: true };
+    if (name.endsWith('native-wechat-account')) return transport.exports;
+    return userCloud;
+  } };
   const auth = () => loadEntry('pages/auth/index.js', ctx);
   const mail = loadEntry('pages/mine/email-link/index.js', ctx);
   mail.onLoad({ mode: 'login' });
@@ -96,12 +117,14 @@ test('signed-out native entry can use the bound mailbox and return after checkin
 test('native mailbox flow authenticates through createLink and reads the existing WeChat dashboard', async () => {
   const d = device();
   const { uid, boundEmail, code, profile } = d.fixture;
+  d.fixture.sdkAccess = 'wechat-session';
   const caller = { appId: 'wx-original-app', openId: 'historical-openid' };
   const historicalProfiles = new Map([[caller.openId, profile]]);
   const identity = { sub: uid, email: boundEmail, email_verified: true,
     providers: [{ id: caller.appId, provider_user_id: caller.openId }] };
   const actions = [], challenges = new Map();
-  const handle = createLink({ originalAppId: caller.appId, emailDeliveryEnabled: true,
+  const handle = createLink({ originalAppId: caller.appId, emailDeliveryEnabled: true, publishableKey: 'fixture',
+    environmentId: 'cloud1-d9glh048lb56b8a00',
     store: {
       hasOriginal: id => historicalProfiles.has(id),
       change(keys, perform) {
@@ -115,10 +138,6 @@ test('native mailbox flow authenticates through createLink and reads the existin
       }
     },
     auth: {
-      wechat(appId, loginCode, openId) {
-        assert.deepEqual([appId, loginCode, openId], [caller.appId, 'one-time-wx-code', caller.openId]);
-        return { sub: uid, access_token: 'wechat-session' };
-      },
       me(token) {
         assert.ok(['wechat-session', 'mail-session'].includes(token));
         return identity;
@@ -152,17 +171,7 @@ test('native mailbox flow authenticates through createLink and reads the existin
       return { result: { ok: true, profile: historicalProfiles.get(caller.openId) } };
     }
     assert.equal(name, 'secondhand-email-link');
-    assert.equal(data.action, 'openWechat');
     return { result: { ok: true, data: await handle(data, caller) } };
-  };
-  d.wx.request = ({ method, url, header, data, success, fail }) => {
-    assert.equal(method, 'POST');
-    assert.match(url, /^https:\/\/[^/]+\/v1\/functions\/secondhand-email-link$/);
-    assert.equal(header.Authorization, 'Bearer wechat-session');
-    actions.push(data.action);
-    handle(data, { accessToken: header.Authorization.slice(7) }).then(result => {
-      success({ data: { Response: { Result: JSON.stringify({ ok: true, data: result }) } } });
-    }, fail);
   };
 
   await enter(d);
@@ -171,7 +180,7 @@ test('native mailbox flow authenticates through createLink and reads the existin
   d.mail.data.code = code;
   await d.mail.finish();
   assert.equal(d.mail.data.error, '');
-  assert.deepEqual(actions, ['openWechat', 'emailLoginBegin', 'emailLoginFinish', 'dashboard']);
+  assert.deepEqual(actions, ['prepareWechat', 'verifyWechat', 'emailLoginBegin', 'emailLoginFinish', 'dashboard']);
   assert.equal(challenges.size, 0);
   assert.equal(d.saved.length, 1);
   assert.equal(d.saved[0], historicalProfiles.get(caller.openId));

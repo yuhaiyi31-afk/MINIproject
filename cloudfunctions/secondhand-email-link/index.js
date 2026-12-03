@@ -25,7 +25,7 @@ function authClient(env, key) {
         res.on('end', () => {
           let data;
           try { data = raw ? JSON.parse(raw) : {}; } catch { return reject(new Error('auth_response')); }
-          if (res.statusCode >= 200 && res.statusCode < 300) return resolve(data);
+          if (res.statusCode >= 200 && res.statusCode < 300 && !data.error && !data.error_code) return resolve(data);
           const reason = String(data.error?.code || data.error || data.code || '').toLowerCase();
           let code = 'AUTH_UNAVAILABLE', message = '账号服务未完成请求，请稍后重试';
           if (reason.startsWith('captcha_')) { code = reason; message = '请先完成图形验证'; }
@@ -43,12 +43,6 @@ function authClient(env, key) {
   }
   return {
     me: (token, device) => request('user/me', 'GET', token, null, device),
-    async wechat(appId, code, openId) {
-      const grant = await request('provider/token', 'POST', key, { provider_id: appId, provider_code: code,
-        provider_params: { provider_code_type: 'open_id', appid: appId } }, openId);
-      if (!grant.provider_token) fail('AUTH_REQUIRED', '未取得微信授权');
-      return request('signin/with/provider', 'POST', key, { provider_token: grant.provider_token }, openId);
-    },
     // CloudBase Auth v3 updateUser({email}) sends and verifies a reauthentication
     // challenge before editing the signed-in user's basic info. The service owns
     // the challenge/address/subject association across these HTTP operations.
@@ -94,15 +88,31 @@ const store = {
   }
 };
 
+function clientKeyForEnvironment(env, key) {
+  // Only the environment's public client key can ever leave the function.
+  try {
+    const [head, body, signature, extra] = key.split('.');
+    if (!head || !body || !signature || extra !== undefined) return '';
+    const header = JSON.parse(Buffer.from(head, 'base64url').toString('utf8'));
+    const claims = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    if (header.alg === 'RS256' && claims.project_id === env && claims.meta?.platform === 'PublishableKey' &&
+        (claims.is_system_admin == null || claims.is_system_admin === false) && (!claims.role || claims.role === 'anon')) return key;
+  } catch { /* Bad configuration fails closed. */ }
+  return '';
+}
+
 exports.main = async event => {
   try {
     const context = cloud.getWXContext();
-    const auth = authClient(process.env.TCB_ENV || process.env.SCF_NAMESPACE || context.ENV, process.env.CLOUDBASE_PUBLISHABLE_KEY);
+    const environmentId = process.env.TCB_ENV || process.env.SCF_NAMESPACE || context.ENV;
+    const publishableKey = clientKeyForEnvironment(environmentId, process.env.CLOUDBASE_PUBLISHABLE_KEY);
+    const auth = authClient(environmentId, publishableKey);
     // API-gateway callers carry the original authenticated token. The native
-    // mini bootstrap alone uses OPENID/APPID from the trusted WeChat runtime.
-    const accessToken = event.tcbContext?.accessToken || '';
+    // mini-program always uses OPENID/APPID from the trusted WeChat runtime.
+    const accessToken = context.OPENID || context.APPID ? '' : event.tcbContext?.accessToken;
     const emailDeliveryEnabled = process.env.EMAIL_DELIVERY_ENABLED === 'true';
-    const data = await createLink({ auth, store, emailDeliveryEnabled })(event, { accessToken, openId: context.OPENID, appId: context.APPID });
+    const data = await createLink({ auth, store, emailDeliveryEnabled, environmentId, publishableKey })(event,
+      { accessToken, openId: context.OPENID, appId: context.APPID });
     return { ok: true, data };
   } catch (error) {
     const known = ['AUTH_REQUIRED','ACCOUNT_RESTRICTED','AUTH_UNAVAILABLE','EMAIL_DELIVERY_DISABLED','ORIGINAL_ACCOUNT_REQUIRED','ACCOUNT_CONFLICT','IDENTITY_MISMATCH','INVALID_ACTION','INVALID_EMAIL','INVALID_CODE','CHALLENGE_EXPIRED','BINDING_BUSY','BINDING_UNCONFIRMED','RATE_LIMITED','captcha_required','captcha_invalid'];
