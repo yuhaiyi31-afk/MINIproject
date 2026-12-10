@@ -340,57 +340,28 @@ async function ensureConversation(input, openid) {
   }
   const id = getConversationId(item._id, openid, sellerOpenId);
   const reference = db.collection(CONVERSATIONS).doc(id);
+  const details = {
+    buyerName: buyer.nickName, buyerAvatar: buyer.avatarUrl, sellerName: seller.nickName, sellerAvatar: seller.avatarUrl,
+    itemTitle: text(item.title, 80), itemPrice: number(item.price),
+    itemThumb: text(item.thumbnail, 500) || (Array.isArray(item.images) && item.images.length ? text(item.images[0], 500) : '')
+  };
+  let existing;
   try {
-    const existing = await reference.get();
-    if (existing && existing.data) {
-      const updated = {
-        ...existing.data,
-        buyerName: buyer.nickName,
-        buyerAvatar: buyer.avatarUrl,
-        itemTitle: text(item.title, 80),
-        itemPrice: number(item.price),
-        itemThumb: text(item.thumbnail, 500) || (Array.isArray(item.images) && item.images.length ? text(item.images[0], 500) : ''),
-        sellerName: seller.nickName,
-        sellerAvatar: seller.avatarUrl,
-        publicId: publicConversationId(existing.data)
-      };
-      const { _id, ...updateData } = updated;
-      await reference.update({ data: updateData });
-      return resolveConversationMedia(publicConversation(updated, openid));
-    }
+    existing = (await reference.get()).data;
   } catch (error) {
     const message = String(error && (error.errMsg || error.message) || '');
     if (!message.includes('does not exist') && !message.includes('DOCUMENT_NOT_FOUND') && !message.includes('-502001')) throw error;
   }
-
-  const legacy = await db.collection(CONVERSATIONS).where({
-    itemId: item._id,
-    buyerOpenId: openid,
-    sellerOpenId
-  }).limit(1).get();
-  const legacyConversation = legacy.data && legacy.data[0];
-  if (legacyConversation) {
-    const publicId = publicConversationId(legacyConversation);
-    await db.collection(CONVERSATIONS).doc(legacyConversation._id).update({
-      data: {
-        publicId,
-        buyerName: buyer.nickName,
-        buyerAvatar: buyer.avatarUrl,
-        itemTitle: text(item.title, 80),
-        itemPrice: number(item.price),
-        itemThumb: text(item.thumbnail, 500) || (Array.isArray(item.images) && item.images.length ? text(item.images[0], 500) : ''),
-        sellerName: seller.nickName,
-        sellerAvatar: seller.avatarUrl
-      }
-    });
-    return resolveConversationMedia(publicConversation({
-      ...legacyConversation,
-      publicId,
-      buyerName: buyer.nickName,
-      buyerAvatar: buyer.avatarUrl,
-      sellerName: seller.nickName,
-      sellerAvatar: seller.avatarUrl
-    }, openid));
+  if (!existing) {
+    const legacy = await db.collection(CONVERSATIONS).where({ itemId: item._id, buyerOpenId: openid, sellerOpenId }).limit(1).get();
+    existing = legacy.data && legacy.data[0];
+  }
+  if (existing) {
+    const metadata = { ...details, publicId: publicConversationId(existing) };
+    // Independent sends atomically append messages and increment unread counts.
+    // Only the display fields read above belong to this update.
+    await db.collection(CONVERSATIONS).doc(existing._id).update({ data: metadata });
+    return resolveConversationMedia(publicConversation({ ...existing, ...metadata }, openid));
   }
 
   const now = Date.now();
@@ -400,16 +371,10 @@ async function ensureConversation(input, openid) {
     publicId: id,
     itemId: item._id,
     itemType: item.publishType === 'service' ? 'service' : 'product',
-    itemTitle: text(item.title, 80),
-    itemPrice: number(item.price),
-    itemThumb: text(item.thumbnail, 500) || (Array.isArray(item.images) && item.images.length ? text(item.images[0], 500) : ''),
+    ...details,
     itemIcon: '📦',
     buyerOpenId: openid,
     sellerOpenId,
-    buyerName: buyer.nickName,
-    buyerAvatar: buyer.avatarUrl,
-    sellerName: seller.nickName,
-    sellerAvatar: seller.avatarUrl,
     lastMessage: welcomeText,
     createdAtMs: now,
     updatedAtMs: now,
@@ -425,8 +390,16 @@ async function ensureConversation(input, openid) {
       createdAt: now
     }]
   };
-  const { _id, ...conversationData } = conversation;
-  await reference.set({ data: conversationData });
+  // add with the deterministic _id is insert-only. A concurrent App or mini
+  // program may already have opened the same thread and received its first reply.
+  try {
+    await db.collection(CONVERSATIONS).add({ data: conversation });
+  } catch (error) {
+    let winner;
+    try { winner = (await reference.get()).data; } catch (_) { throw error; }
+    if (!winner || winner.itemId !== item._id || winner.buyerOpenId !== openid || winner.sellerOpenId !== sellerOpenId) throw error;
+    return resolveConversationMedia(publicConversation(winner, openid));
+  }
   return resolveConversationMedia(publicConversation(conversation, openid));
 }
 
